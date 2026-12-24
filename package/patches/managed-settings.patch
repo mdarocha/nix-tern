@@ -1,0 +1,577 @@
+Managed settings
+
+/etc/tern/settings.json (or the file TERN_MANAGED_SETTINGS names) goes over the
+user's settings.json, sections merged key by key, for administrators and
+package managers.
+
+- Tern never writes a managed value to the user's file, and the user's own
+  value applies again once its key is no longer managed.
+- A change against a managed key is undone as it is saved, with a notice that
+  names the key and the file.
+- A missing file changes nothing. One that doesn't parse is logged and ignored.
+- The new setting first_run_prompts, on by default, turns off the offers of a
+  first launch: to install omp and to sign in.
+
+diff --git a/app/tern/src/daemon/server/host_settings.rs b/app/tern/src/daemon/server/host_settings.rs
+index 092d96a..90c5ef7 100644
+--- a/app/tern/src/daemon/server/host_settings.rs
++++ b/app/tern/src/daemon/server/host_settings.rs
+@@ -60,6 +60,10 @@ fn save(settings: &mut Settings, patch: &str) -> Result<(), String> {
+ 		)
+ 	})?;
+ 	side::apply_host(settings, &patch)?;
++	if let Some(managed) = crate::settings::managed::enforce(settings) {
++		*settings = Settings::load();
++		return Err(managed);
++	}
+ 	settings.save_now().map_err(|error| {
+ 		*settings = Settings::load();
+ 		format!("Could not save this machine's settings: {error}")
+diff --git a/app/tern/src/managed.rs b/app/tern/src/managed.rs
+index 4d5965a..ece1018 100644
+--- a/app/tern/src/managed.rs
++++ b/app/tern/src/managed.rs
+@@ -1955,6 +1955,7 @@ fn run(
+ 	// seconds, off the window's thread).
+ 	let mut other = survey(&root, outside);
+ 	if root.tool.command().is_some()
++		&& crate::settings::Settings::load().first_run_prompts
+ 		&& let Some(kind) = claim_offer(&root, (outside.on_path)(&root), other.as_ref())
+ 	{
+ 		tracing::info!(tool = root.tool.name, ?kind, "offering tool");
+diff --git a/app/tern/src/session.rs b/app/tern/src/session.rs
+index 0c61c4e..67a6035 100644
+--- a/app/tern/src/session.rs
++++ b/app/tern/src/session.rs
+@@ -196,6 +196,10 @@ pub struct Session {
+ 	/// settings include: those up to its own last save or the last it took
+ 	/// on ([`Self::follow_saved`]).
+ 	saves_seen:            u64,
++	/// How many saves put managed settings back over a change
++	/// ([`crate::settings::managed::enforce`]): the Settings screen takes the
++	/// settings on again as this counts up.
++	pub settings_enforced: u64,
+ 	/// The private home an ephemeral session's programs run in, removed
+ 	/// with the session ([`stencil_login::home`], [`home_dir`],
+ 	/// [`scratch_dir`]).
+@@ -766,6 +770,7 @@ impl Session {
+ 			version: 0,
+ 			ephemeral,
+ 			saves_seen: crate::settings::saves(),
++			settings_enforced: 0,
+ 			#[cfg(unix)]
+ 			private_home: home,
+ 			window_key: String::new(),
+@@ -4378,6 +4383,13 @@ impl Session {
+ 	/// thread); a failure becomes an error toast, at once or from
+ 	/// [`Self::poll`] once the write fails.
+ 	pub fn save_settings(&mut self) {
++		#[cfg(native)]
++		if !self.ephemeral
++			&& let Some(managed) = crate::settings::managed::enforce(&mut self.settings)
++		{
++			self.settings_enforced += 1;
++			self.out.toasts.push(unsaved_toast(managed));
++		}
+ 		self.touch();
+ 		self.repos.configure(&self.settings.git);
+ 		#[cfg(desktop)]
+diff --git a/app/tern/src/settings.rs b/app/tern/src/settings.rs
+index f067545..21c46c3 100644
+--- a/app/tern/src/settings.rs
++++ b/app/tern/src/settings.rs
+@@ -1029,6 +1029,10 @@ pub struct Settings {
+ 	/// since the version launched before (`crate::changelog`); off, it
+ 	/// doesn't, and the palette's What's new still shows them.
+ 	pub whats_new:               bool = true,
++	/// The offers of a first launch show: signing in (`view::account`) and
++	/// installing omp (`view::managed`); off, neither does until this is on
++	/// again, and the palette still has both.
++	pub first_run_prompts:       bool = true,
+ 	/// A shipped Tern sends crash and freeze reports from the logs
+ 	/// folder to build.stencil.so (`crate::crash`; Settings › Advanced ›
+ 	/// Send crash reports); off, they stay on disk unsent.
+@@ -1636,6 +1640,7 @@ impl Settings {
+ 			if let Err(error) = ui_state::restore(dir, &mut values) {
+ 				tracing::warn!(path = %path.display(), %error, "cannot restore or migrate UI state");
+ 			}
++			managed::apply(&mut values);
+ 			Self::from_values(values)
+ 		};
+ 		#[cfg(wasm)]
+@@ -2050,9 +2055,10 @@ fn prune(values: &mut Map<String, Value>, defaults: &Map<String, Value>, path: &
+ #[cfg(native)]
+ fn write(dir: &Path, changes: Value) -> io::Result<()> {
+ 	let _span = tracing::debug_span!("settings_save", path = %dir.display()).entered();
+-	let Value::Object(changes) = changes else {
++	let Value::Object(mut changes) = changes else {
+ 		unreachable!("settings serialize as an object")
+ 	};
++	managed::withhold(dir, &mut changes)?;
+ 	ui_state::save(dir, changes)
+ }
+ 
+@@ -2170,6 +2176,8 @@ pub mod files;
+ mod keybinds;
+ mod layout;
+ pub mod lsp;
++#[cfg(native)]
++pub mod managed;
+ pub mod notebook;
+ pub mod prompt;
+ pub(crate) mod schema;
+@@ -2195,10 +2203,12 @@ fn saved<T: serde::de::DeserializeOwned + Default>() -> T {
+ 	let Some(path) = config_dir().map(|dir| dir.join(FILE)) else {
+ 		return T::default();
+ 	};
+-	std::fs::read(&path)
++	let mut values = std::fs::read(&path)
+ 		.ok()
+-		.and_then(|text| serde_json::from_slice::<T>(&text).ok())
+-		.unwrap_or_default()
++		.and_then(|text| serde_json::from_slice(&text).ok())
++		.unwrap_or_default();
++	managed::apply(&mut values);
++	serde_json::from_value(Value::Object(values)).unwrap_or_default()
+ }
+ 
+ /// The file the settings are saved in (`settings.json` in [`config_dir`]),
+diff --git a/app/tern/src/settings/managed.rs b/app/tern/src/settings/managed.rs
+new file mode 100644
+index 0000000..0ba1b10
+--- /dev/null
++++ b/app/tern/src/settings/managed.rs
+@@ -0,0 +1,366 @@
++//! Settings the system manages: a JSON file in `settings.json`'s shape
++//! (`/etc/tern/settings.json`, or the one [`ENV`] names) whose values win over
++//! the user's. An administrator's or a package manager's; Tern only reads it.
++//!
++//! Every load puts them over the user's ([`apply`]), sections and tables
++//! merged key by key, and every write puts the user's own back in their place
++//! ([`withhold`]): `settings.json` never holds a managed value, and the user's
++//! applies again once its key is no longer managed. A change against one is
++//! undone as it is saved ([`enforce`]).
++//!
++//! Each load reads the file again, so a running daemon follows a change of it
++//! at its next read, a window when it opens or reloads its settings.
++
++use std::{
++	fs, io,
++	path::{Path, PathBuf},
++};
++
++use parking_lot::Mutex;
++use serde_json::{Map, Value};
++use stencil_os::user::Env;
++
++use super::{FILE, Settings, schema, ui_state};
++
++type Object = Map<String, Value>;
++
++/// Environment variable that names another managed file.
++pub const ENV: &str = "TERN_MANAGED_SETTINGS";
++
++/// The managed file on Unix.
++const PATH: &str = "/etc/tern/settings.json";
++
++/// One managed setting, as this version saves it.
++#[derive(Clone, PartialEq)]
++struct Leaf {
++	path:  Vec<String>,
++	value: Value,
++}
++
++/// Every layer this process applied, the one in effect last.
++static LAYERS: Mutex<Vec<Vec<Leaf>>> = Mutex::new(Vec::new());
++
++/// The managed file, whether or not there is one. Unit tests have only the
++/// one they name, whatever the machine they run on manages.
++fn path() -> Option<PathBuf> {
++	Env::current()
++		.path(ENV)
++		.or_else(|| cfg!(all(unix, not(test))).then(|| PathBuf::from(PATH)))
++}
++
++/// Reads the managed file and puts its settings over `values`; one that does
++/// not read leaves the layer before it in effect.
++pub(super) fn apply(values: &mut Object) {
++	let layer = read();
++	let mut layers = LAYERS.lock();
++	if let Some(layer) = layer
++		&& layers
++			.last()
++			.map_or(!layer.is_empty(), |last| *last != layer)
++	{
++		layers.push(layer);
++	}
++	for leaf in layers.last().into_iter().flatten() {
++		put(values, &leaf.path, leaf.value.clone());
++	}
++}
++
++/// Puts the user's own values, as the files in `dir` hold them, in place of
++/// the managed ones in `changes` ([`Settings::changes`]).
++pub(super) fn withhold(dir: &Path, changes: &mut Object) -> io::Result<()> {
++	let layers = LAYERS.lock().clone();
++	let Some((current, past)) = layers.split_last() else {
++		return Ok(());
++	};
++	let mut user = Settings::values(&fs::read(dir.join(FILE)).unwrap_or_default());
++	ui_state::restore(dir, &mut user)?;
++	let defaults = tree(&Settings::default());
++	// Settings loaded under an earlier layer still hold its values.
++	let stale: Vec<_> = past
++		.iter()
++		.flatten()
++		.filter(|leaf| {
++			get(changes, &leaf.path).or_else(|| get(&defaults, &leaf.path)) == Some(&leaf.value)
++		})
++		.collect();
++	for leaf in current.iter().chain(stale) {
++		match get(&user, &leaf.path) {
++			Some(value) => put(changes, &leaf.path, value.clone()),
++			None => take(changes, &leaf.path),
++		}
++	}
++	Ok(())
++}
++
++/// Puts back the managed values `settings` strayed from; says which when the
++/// user changed them.
++pub fn enforce(settings: &mut Settings) -> Option<String> {
++	let layers = LAYERS.lock().clone();
++	let (current, past) = layers.split_last()?;
++	let mut values = tree(settings);
++	let strayed: Vec<_> = current
++		.iter()
++		.filter(|leaf| get(&values, &leaf.path) != Some(&leaf.value))
++		.collect();
++	if strayed.is_empty() {
++		return None;
++	}
++	let changed: Vec<_> = strayed
++		.iter()
++		.filter(|leaf| {
++			let value = get(&values, &leaf.path);
++			// Left over from an earlier layer: not the user's doing.
++			!past
++				.iter()
++				.flatten()
++				.any(|old| old.path == leaf.path && Some(&old.value) == value)
++		})
++		.map(|leaf| leaf.path.join("."))
++		.collect();
++	for leaf in strayed {
++		put(&mut values, &leaf.path, leaf.value.clone());
++	}
++	*settings = Settings::from_values(values);
++	(!changed.is_empty()).then(|| {
++		let file = path().unwrap_or_default();
++		format!("{}: managed by {}", changed.join(", "), file.display())
++	})
++}
++
++/// The settings in the managed file, none when it is missing; `None` when it
++/// does not read.
++fn read() -> Option<Vec<Leaf>> {
++	let Some(path) = path() else {
++		return Some(Vec::new());
++	};
++	let text = match fs::read(&path) {
++		Ok(text) => text,
++		Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
++		Err(error) => {
++			tracing::warn!(path = %path.display(), %error, "cannot read managed settings");
++			return None;
++		},
++	};
++	let values = serde_json::from_slice::<Object>(&text)
++		.inspect_err(|error| {
++			tracing::warn!(path = %path.display(), %error, "cannot parse managed settings; ignoring them");
++		})
++		.ok()?;
++	let values = Settings::readable(values, &[]);
++	let read = tree(&Settings::from_values(values.clone()));
++	let mut layer = Vec::new();
++	leaves(values, &mut Vec::new(), &mut layer);
++	layer.retain_mut(|leaf| {
++		let Some(value) = get(&read, &leaf.path) else {
++			tracing::warn!(key = %leaf.path.join("."), "unknown managed setting; ignoring it");
++			return false;
++		};
++		leaf.value.clone_from(value);
++		true
++	});
++	Some(layer)
++}
++
++/// Collects the settings in `values`, which is at `path`.
++fn leaves(values: Object, path: &mut Vec<String>, out: &mut Vec<Leaf>) {
++	for (key, value) in values {
++		path.push(key);
++		match value {
++			// A tagged enum (`background.source`) changes variants as one value.
++			Value::Object(fields) if schema::shape(&path.join(".")).kind != "enum" => {
++				leaves(fields, path, out);
++			},
++			value => out.push(Leaf { path: path.clone(), value }),
++		}
++		path.pop();
++	}
++}
++
++fn tree(settings: &Settings) -> Object {
++	match serde_json::to_value(settings) {
++		Ok(Value::Object(values)) => values,
++		_ => Object::new(),
++	}
++}
++
++fn get<'a>(values: &'a Object, path: &[String]) -> Option<&'a Value> {
++	let (key, inner) = path.split_first()?;
++	let value = values.get(key)?;
++	if inner.is_empty() {
++		return Some(value);
++	}
++	get(value.as_object()?, inner)
++}
++
++/// Sets `path`, making the sections it is in.
++fn put(values: &mut Object, path: &[String], value: Value) {
++	let Some((key, inner)) = path.split_first() else {
++		return;
++	};
++	if inner.is_empty() {
++		values.insert(key.clone(), value);
++		return;
++	}
++	let slot = values.entry(key.as_str()).or_insert(Value::Null);
++	if !slot.is_object() {
++		*slot = Value::Object(Object::new());
++	}
++	if let Value::Object(section) = slot {
++		put(section, inner, value);
++	}
++}
++
++/// Drops `path`, and the sections that empties.
++fn take(values: &mut Object, path: &[String]) {
++	let Some((key, inner)) = path.split_first() else {
++		return;
++	};
++	if inner.is_empty() {
++		values.shift_remove(key);
++		return;
++	}
++	let Some(Value::Object(section)) = values.get_mut(key) else {
++		return;
++	};
++	take(section, inner);
++	if section.is_empty() {
++		values.shift_remove(key);
++	}
++}
++
++#[cfg(test)]
++mod tests {
++	use serde_json::json;
++	use tempfile::TempDir;
++
++	use super::*;
++	use crate::settings::{BackgroundSource, write};
++
++	/// A settings folder and the managed file beside it.
++	struct Machine(TempDir);
++
++	impl Machine {
++		fn new(managed: &Value, user: &Value) -> Self {
++			let machine = Self(tempfile::tempdir().expect("tmp"));
++			// SAFETY: nextest runs each test in a process of its own; nothing
++			// else reads the environment here.
++			unsafe { std::env::set_var(ENV, machine.managed()) };
++			fs::write(machine.managed(), managed.to_string()).expect("managed");
++			fs::write(machine.0.path().join(FILE), user.to_string()).expect("user");
++			machine
++		}
++
++		fn managed(&self) -> PathBuf {
++			self.0.path().join("managed.json")
++		}
++
++		fn load(&self) -> Settings {
++			Settings::load_from(self.0.path())
++		}
++
++		fn save(&self, settings: &Settings) {
++			write(self.0.path(), settings.changes().expect("json")).expect("save");
++		}
++
++		fn json(&self, file: &str) -> Value {
++			let text = fs::read(self.0.path().join(file)).expect("a file");
++			serde_json::from_slice(&text).expect("json")
++		}
++	}
++
++	#[test]
++	fn managed_values_win_and_never_reach_the_users_files() {
++		let user = json!({
++			"auto_update": true, "font_size": 17, "future": 1,
++			"git": {"auto_fetch_minutes": 30, "future": true},
++			"keybinds": {"ctrl+a": "new_tab"},
++		});
++		let machine = Machine::new(
++			&json!({
++				"auto_update": true, "font_size": 20, "opacity": 80, "tabs_width": 300,
++				"git": {"auto_fetch_minutes": 0}, "keybinds": {"ctrl+b": "new_tab"},
++			}),
++			&user,
++		);
++		let mut settings = machine.load();
++		assert_eq!(
++			(settings.font_size, settings.opacity, settings.git.auto_fetch_minutes),
++			(20, 80, 0)
++		);
++		assert_eq!(settings.tabs_width, Some(300));
++		assert_eq!(settings.keybinds.len(), 2, "tables merge key by key");
++
++		settings.overscroll = false;
++		settings.park_pile = 0.75;
++		machine.save(&settings);
++		let mut saved = user;
++		saved["overscroll"] = json!(false);
++		assert_eq!(machine.json(FILE), saved);
++		assert_eq!(machine.json("state.json"), json!({"park_pile": 0.75}));
++
++		fs::remove_file(machine.managed()).expect("unmanage");
++		let settings = machine.load();
++		assert_eq!((settings.font_size, settings.git.auto_fetch_minutes), (17, 30));
++		assert_eq!(settings.tabs_width, None);
++	}
++
++	#[test]
++	fn a_change_against_a_managed_value_is_undone_and_named() {
++		let machine = Machine::new(&json!({"auto_update": false, "font_size": 20}), &json!({}));
++		let mut settings = machine.load();
++		assert_eq!(enforce(&mut settings), None);
++
++		settings.auto_update = true;
++		settings.overscroll = false;
++		let managed = enforce(&mut settings).expect("a refusal");
++		assert!(managed.contains("auto_update") && !managed.contains("font_size"), "{managed}");
++		assert!(!settings.auto_update && !settings.overscroll);
++	}
++
++	#[test]
++	fn a_window_open_across_a_change_of_the_managed_file_saves_none_of_the_old_values() {
++		let machine = Machine::new(
++			&json!({"font_size": 20, "opacity": 80, "whats_new": false}),
++			&json!({"opacity": 70}),
++		);
++		let mut window = machine.load();
++		fs::write(machine.managed(), r#"{"font_size": 22}"#).expect("rebuild");
++		let _daemon = machine.load();
++
++		window.overscroll = false;
++		assert_eq!(enforce(&mut window), None, "the user changed nothing managed");
++		assert_eq!(window.font_size, 22);
++		machine.save(&window);
++		assert_eq!(machine.json(FILE), json!({"opacity": 70, "overscroll": false}));
++	}
++
++	#[test]
++	fn what_does_not_read_is_left_to_the_user() {
++		let user = json!({"font_size": 17, "background": {"source": {"folder": "sky"}}});
++		let machine = Machine::new(
++			&json!({
++				"font_size": "large", "no_such_setting": 1, "whats_new": false,
++				"background": {"source": {"file": "sky.mp4"}},
++			}),
++			&user,
++		);
++		let settings = machine.load();
++		assert_eq!((settings.font_size, settings.whats_new), (17, false));
++		assert_eq!(settings.background.source, Some(BackgroundSource::File("sky.mp4".into())));
++		machine.save(&settings);
++		assert_eq!(machine.json(FILE), user);
++	}
++
++	#[test]
++	fn a_missing_or_malformed_file_changes_nothing() {
++		let user = json!({"auto_update": false, "font_size": 17});
++		let machine = Machine::new(&json!({}), &user);
++		for managed in ["", "{", "[]", "{\"font_size\": 20"] {
++			fs::write(machine.managed(), managed).expect("managed");
++			let settings = machine.load();
++			assert_eq!((settings.auto_update, settings.font_size), (false, 17), "{managed:?}");
++			machine.save(&settings);
++			assert_eq!(machine.json(FILE), user);
++		}
++	}
++}
+diff --git a/app/tern/src/view/account.rs b/app/tern/src/view/account.rs
+index e7acef4..9c61fc6 100644
+--- a/app/tern/src/view/account.rs
++++ b/app/tern/src/view/account.rs
+@@ -527,7 +527,10 @@ pub fn attach(app: &mut Tern, wake: stencil_thread::Wake) {
+ fn loaded(app: &mut Tern, read: Result<Option<Stored>, String>) {
+ 	// A saved sign-in, or none, puts the first start behind. The welcome
+ 	// card must not cover the session recovery controls.
+-	let first = read.is_ok() && !super::update::recovering(app) && first_start();
++	let first = read.is_ok()
++		&& app.session.settings.first_run_prompts
++		&& !super::update::recovering(app)
++		&& first_start();
+ 	let acct = &mut app.account;
+ 	match read {
+ 		Ok(Some(stored)) if stored.refresh_token.is_some() => {
+diff --git a/app/tern/src/view/prefs/mod.rs b/app/tern/src/view/prefs/mod.rs
+index 97d6958..a1fc99e 100644
+--- a/app/tern/src/view/prefs/mod.rs
++++ b/app/tern/src/view/prefs/mod.rs
+@@ -927,8 +927,10 @@ impl PrefsModel for TernPrefsModel {
+ 				|| old.hibernate.enabled != next.hibernate.enabled
+ 				|| old.renderer != next.renderer;
+ 			app.session.settings = next;
++			let enforced = app.session.settings_enforced;
+ 			app.session.save_settings();
+-			if keys {
++			// The Keyboard page put its edits in effect before this save.
++			if keys || enforced != app.session.settings_enforced {
+ 				super::keys::apply(app);
+ 			}
+ 			if plugins {
+@@ -1264,18 +1266,20 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
+ 	if app
+ 		.ui
+ 		.context::<ClientSettings>(kit.root())
+-		.is_none_or(|s| s.0 != app.session.settings)
++		.is_none_or(|s| s.0 != app.session.settings || s.1 != app.session.settings_enforced)
+ 	{
+-		app.ui
+-			.provide(kit.root(), ClientSettings(app.session.settings.clone()));
++		app.ui.provide(
++			kit.root(),
++			ClientSettings(app.session.settings.clone(), app.session.settings_enforced),
++		);
+ 	}
+ }
+ 
+ #[derive(PartialEq)]
+-struct ClientSettings(Settings);
++struct ClientSettings(Settings, u64);
+ 
+ fn settings_changed(doc: &mut Document, root: NodeId) {
+-	let Some(ClientSettings(next)) = doc.context::<ClientSettings>(root) else {
++	let Some(ClientSettings(next, _)) = doc.context::<ClientSettings>(root) else {
+ 		return;
+ 	};
+ 	let kit = kit::Prefs::from_root(root);
+@@ -1514,7 +1518,7 @@ pub fn mount(app: &mut Tern) {
+ 	app.ui
+ 		.watch_context::<ClientSettings>(root, settings_changed);
+ 	app.ui
+-		.provide(root, ClientSettings(app.session.settings.clone()));
++		.provide(root, ClientSettings(app.session.settings.clone(), app.session.settings_enforced));
+ 	app.ui.provide(root, PrefsPolicy {
+ 		title:            Some(stencil_i18n::tr!("prefs.mod.settings")),
+ 		exit_label:       String::new(),

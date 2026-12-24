@@ -1,0 +1,7 @@
+{
+  "version": "1.0.4",
+  "rev": "9f6b5a5ca593f1e214bc37f44764447228b7e2fd",
+  "hash": "sha256-caYEO21Kzd5ZrjvC4eyZPQ4R58FEGklvzUvyDw7+hJg=",
+  "cargoHash": "sha256-kuJ8vKsW0siHH/1PO1DIP165/Q99no+A7hILDn0pXYM=",
+  "rustToolchain": "nightly-2026-12-13"
+}

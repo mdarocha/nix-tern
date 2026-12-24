@@ -1,0 +1,604 @@
+Run from the Nix store
+
+A store executable is read-only, has another path in every version and is
+garbage collected some time after an upgrade.
+
+- Updates: a build in the store checks for none and says that the package
+  manager updates it.
+- Paths written down for later (Start at login, desktop entries, the remote
+  service's unit, the remote pbcopy) and those that start the installed build
+  (Restart Tern, the tray, the session daemon's in-place restart) name the
+  profile's link to Tern, which an upgrade points at the next build.
+- After an upgrade the session daemon and this user's remote service see that
+  the link leads to another build, as they see a replaced file elsewhere.
+- Programs that the package brings along (TERN_HELPER_PATH at build time,
+  folders joined as in PATH) are found after those on the user's PATH. The
+  folders stay out of the environment of panes and of the programs started.
+
+diff --git a/app/tern/locales/core.toml b/app/tern/locales/core.toml
+index d7a20a5..fab0266 100644
+--- a/app/tern/locales/core.toml
++++ b/app/tern/locales/core.toml
+@@ -29268,6 +29268,9 @@ vi = "Bản cập nhật không chứa gói ứng dụng."
+ zh-Hans = "更新包中没有应用程序包。"
+ zh-Hant = "更新包中沒有應用程式包。"
+ 
++[core.update.a_package_manager_installed_tern_and_updates_it]
++en = "A package manager installed Tern and updates it."
++
+ [core.update.this_is_a_development_build_it_doesn_t_update]
+ en = "This is a development build: it doesn't update itself."
+ ar = "هذا إصدار تطويري: لا يحدّث نفسه."
+diff --git a/app/tern/src/daemon/copy.rs b/app/tern/src/daemon/copy.rs
+index cd438c3..1ebf737 100644
+--- a/app/tern/src/daemon/copy.rs
++++ b/app/tern/src/daemon/copy.rs
+@@ -95,7 +95,7 @@ fn remote(identity: &Identity) -> bool {
+ fn shims() -> Option<&'static PathBuf> {
+ 	static DIR: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+ 		let dir = super::state::state_dir()?.join("remote-bin");
+-		let exe = std::env::current_exe().ok()?;
++		let exe = stencil_os::store::stable_exe().ok()?;
+ 		match write_shim(&dir, "pbcopy", &shim_script(&exe)) {
+ 			Ok(()) => Some(dir),
+ 			Err(error) => {
+diff --git a/app/tern/src/daemon/remote/install.rs b/app/tern/src/daemon/remote/install.rs
+index cb81db4..a350780 100644
+--- a/app/tern/src/daemon/remote/install.rs
++++ b/app/tern/src/daemon/remote/install.rs
+@@ -359,6 +359,8 @@ fn runs(text: &str) -> Option<String> {
+ #[cfg(unix)]
+ fn service_program(exe: &Path) -> Result<PathBuf, String> {
+ 	match program(serve::root_only_exe(exe)) {
++		// Root alone can change the link too, and it follows upgrades.
++		Program::Here(real) if stencil_os::store::in_store(&real) => Ok(exe.to_path_buf()),
+ 		Program::Here(exe) => Ok(exe),
+ 		Program::Copy(why) => {
+ 			tracing::info!(%why, "copying Tern for the system service");
+@@ -1045,7 +1047,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
+ 	};
+ 	let prefix = args.prefix.clone().unwrap_or_else(|| PathBuf::from("/"));
+ 	let staging = args.prefix.is_some();
+-	let exe = match std::env::current_exe().and_then(|e| e.canonicalize()) {
++	let exe = match stencil_os::store::stable_exe() {
+ 		Ok(exe) => exe,
+ 		Err(error) => return fail(&error.to_string()),
+ 	};
+@@ -1433,14 +1435,9 @@ fn system_next(access: &Path, existing: bool, allow: &[String]) {
+ #[cfg(unix)]
+ pub(super) fn enable_user() -> Result<(), String> {
+ 	let _span = tracing::debug_span!("remote_enable_user").entered();
+-	let exe = std::env::current_exe()
+-		.and_then(|e| e.canonicalize())
+-		.map_err(|e| {
+-			stencil_i18n::tr!(
+-				"daemon.remote_install.s_own_program",
+-				e = stencil_i18n::Arg::display(&e),
+-			)
+-		})?;
++	let exe = stencil_os::store::stable_exe().map_err(|e| {
++		stencil_i18n::tr!("daemon.remote_install.s_own_program", e = stencil_i18n::Arg::display(&e),)
++	})?;
+ 	let account = Account::current().ok_or_else(|| {
+ 		stencil_i18n::tr!("daemon.remote_install.user_has_no_password_database_entry")
+ 	})?;
+@@ -1898,11 +1895,14 @@ fn user_pid(account: &Account) -> Option<u32> {
+ 
+ /// Whether process `pid` runs an older build than the program: the file it
+ /// started from was renamed aside by an update ([`crate::update::replaced`])
+-/// or deleted since (`/proc/PID/exe` follows it).
++/// or deleted since (`/proc/PID/exe` follows it), or `program` links to this
++/// process's build in a package manager's store and `pid` runs another.
+ #[cfg(all(unix, not(target_os = "macos")))]
+-fn runs_replaced(pid: u32, _program: &Path) -> bool {
++fn runs_replaced(pid: u32, program: &Path) -> bool {
+ 	fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+-		crate::update::replaced(&exe) || exe.to_string_lossy().ends_with(" (deleted)")
++		crate::update::replaced(&exe)
++			|| exe.to_string_lossy().ends_with(" (deleted)")
++			|| stencil_os::store::own_link(program).is_some_and(|own| own != exe)
+ 	})
+ }
+ 
+diff --git a/app/tern/src/daemon/server/restart.rs b/app/tern/src/daemon/server/restart.rs
+index ba17d43..408c3f9 100644
+--- a/app/tern/src/daemon/server/restart.rs
++++ b/app/tern/src/daemon/server/restart.rs
+@@ -522,7 +522,12 @@ impl Exe {
+ 				e = stencil_i18n::Arg::display(&e),
+ 			)
+ 		})?;
+-		Self::at(path)
++		// An upgrade in a package manager's store changes the link to it, never
++		// the file.
++		let link = stencil_os::store::stable_exe()
++			.ok()
++			.filter(|link| stencil_os::store::own_link(link).is_some());
++		Self::at(link.unwrap_or(path))
+ 	}
+ 
+ 	/// The executable at `path` as it is on disk now.
+@@ -607,6 +612,21 @@ mod tests {
+ 		assert!(exe.replaced().is_err(), "nothing installed there");
+ 	}
+ 
++	#[test]
++	#[cfg(unix)]
++	fn a_link_to_another_build_is_a_build_to_become() {
++		let dir = tempfile::tempdir().expect("temp dir");
++		let [old, new, link] = ["old", "new", "tern"].map(|name| dir.path().join(name));
++		std::fs::write(&old, b"build").expect("write");
++		std::fs::write(&new, b"build").expect("write");
++		std::os::unix::fs::symlink(&old, &link).expect("link");
++		let exe = Exe::at(link.clone()).expect("reads");
++		assert!(exe.replaced().is_err(), "the build it started from");
++		std::fs::remove_file(&link).expect("unlink");
++		std::os::unix::fs::symlink(&new, &link).expect("link");
++		assert_eq!(exe.replaced(), Ok(link.to_string_lossy().into_owned()));
++	}
++
+ 	/// Connection `conn` of `daemon` says hello as `kind` (with an
+ 	/// `identity`: through the network service) and, when `relaunches`, that
+ 	/// it starts again when asked; its frames arrive on the receiver.
+diff --git a/app/tern/src/firstrun.rs b/app/tern/src/firstrun.rs
+index 9a93323..cd7026c 100644
+--- a/app/tern/src/firstrun.rs
++++ b/app/tern/src/firstrun.rs
+@@ -55,7 +55,7 @@ use std::process::{Command, Stdio};
+ use std::{fs, io};
+ 
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+-use stencil_os::fs::LinkTo;
++use stencil_os::{fs::LinkTo, store::in_store};
+ 
+ /// What [`integrate`] does with Tern's integration with the system.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -706,18 +706,6 @@ pub(crate) fn unlink(exe: &Path, at: &Path) -> io::Result<bool> {
+ 	fs::remove_file(at).map(|()| true)
+ }
+ 
+-/// Package managers' stores, whose paths change with every version of a
+-/// package ([`in_store`]).
+-#[cfg(any(target_os = "macos", target_os = "linux"))]
+-const STORES: [&str; 2] = ["/nix/store", "/gnu/store"];
+-
+-/// Whether `exe` (canonical) runs from a package manager's store
+-/// ([`STORES`]).
+-#[cfg(any(target_os = "macos", target_os = "linux"))]
+-pub(crate) fn in_store(exe: &Path) -> bool {
+-	STORES.iter().any(|store| exe.starts_with(store))
+-}
+-
+ /// What to do with a command-line link to an executable.
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/app/tern/src/main.rs b/app/tern/src/main.rs
+index 6b8fb44..f8aa255 100644
+--- a/app/tern/src/main.rs
++++ b/app/tern/src/main.rs
+@@ -200,6 +200,12 @@ fn main() -> ExitCode {
+ 		own_bin: true,
+ 		capture: Some(tern::settings::ENV_CAPTURE_ENV),
+ 	});
++	// Dialog and desktop tools a package brings along, which the user's `PATH`
++	// may lack: folders joined as in `PATH`.
++	#[cfg(hosts)]
++	if let Some(path) = option_env!("TERN_HELPER_PATH") {
++		stencil_os::store::set_helper_path(path);
++	}
+ 	// Git blocks and pane headers run the first `git` that works, the login
+ 	// shell's first: an app started from the Dock has only the system's
+ 	// `PATH`, where `/usr/bin/git` is the Xcode shim. The login's fallback
+diff --git a/app/tern/src/tray/act.rs b/app/tern/src/tray/act.rs
+index 19b9884..d00dc5b 100644
+--- a/app/tern/src/tray/act.rs
++++ b/app/tern/src/tray/act.rs
+@@ -387,7 +387,7 @@ fn restart_daemon(
+ /// # Errors
+ /// Tern could not start; the message to log.
+ pub fn launch() -> Result<(), String> {
+-	let exe = std::env::current_exe().map_err(|e| {
++	let exe = stencil_os::store::stable_exe().map_err(|e| {
+ 		stencil_i18n::tr!(
+ 			"core.tray_act.tern_can_t_find_itself_e",
+ 			e = stencil_i18n::Arg::display(&e)
+diff --git a/app/tern/src/update.rs b/app/tern/src/update.rs
+index e239590..56e2cbc 100644
+--- a/app/tern/src/update.rs
++++ b/app/tern/src/update.rs
+@@ -1056,9 +1056,15 @@ static INSTALLATION: LazyLock<Result<Install, String>> = LazyLock::new(|| {
+ /// itself: a build.stencil.so package in a folder this process may write.
+ ///
+ /// # Errors
+-/// The message to show: a development build, not a package, or a
+-/// read-only folder.
++/// The message to show: a build in a package manager's store, a development
++/// build, not a package, or a read-only folder.
+ pub fn installation(exe: &Path) -> Result<Install, String> {
++	if stencil_os::store::in_store(exe) {
++		return Err(
++			stencil_i18n::tr!("core.update.a_package_manager_installed_tern_and_updates_it")
++				.into_owned(),
++		);
++	}
+ 	if crate::commit().is_none() {
+ 		return Err(
+ 			stencil_i18n::tr!("core.update.this_is_a_development_build_it_doesn_t_update")
+@@ -1951,6 +1957,7 @@ fn run(
+ 		(Ok(install), Ok(store)) => (install, store),
+ 		(Err(why), _) => {
+ 			emit(Status::Unsupported(why.clone()));
++			crate::daemon::remote::pair::restart_replaced_service();
+ 			return;
+ 		},
+ 		(_, Err(why)) => {
+@@ -2612,7 +2619,7 @@ pub fn relaunch(why: Relaunch, windows: &[String], place: &Place) -> Result<(),
+ 	let exe = match (&*INSTALLATION, why) {
+ 		(Ok(install), _) => install.exe.clone(),
+ 		(Err(reason), Relaunch::Update) => return Err(reason.clone()),
+-		(Err(_), Relaunch::Restart) => std::env::current_exe().map_err(|e| {
++		(Err(_), Relaunch::Restart) => stencil_os::store::stable_exe().map_err(|e| {
+ 			stencil_i18n::tr!(
+ 				"core.update.tern_can_t_find_itself_e",
+ 				e = stencil_i18n::Arg::display(&e)
+@@ -4161,6 +4168,14 @@ pub(crate) mod tests {
+ 		assert!(!replaced(Path::new("/home/me/.local/tern/tern")));
+ 	}
+ 
++	#[test]
++	fn a_package_store_updates_the_build_in_it() {
++		let why = |exe: &str| installation(Path::new(exe)).err();
++		let store = why("/nix/store/0abc-tern-1.0.3/bin/tern");
++		assert!(store.is_some());
++		assert_ne!(store, why("/opt/tern/tern"), "it is neither unpackaged nor read-only");
++	}
++
+ 	#[test]
+ 	fn only_a_disk_image_or_translocated_bundle_is_told_to_move() {
+ 		let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+diff --git a/lib/av/src/thumbnail.rs b/lib/av/src/thumbnail.rs
+index aff9314..8d540f1 100644
+--- a/lib/av/src/thumbnail.rs
++++ b/lib/av/src/thumbnail.rs
+@@ -86,7 +86,7 @@ fn movie(path: &Path, kind: FileType) -> Option<PremulBitmap> {
+ 		FileType::MpegVideo => "mpeg",
+ 		_ => return None,
+ 	};
+-	let mut command = Command::new("ffmpeg");
++	let mut command = Command::new(stencil_os::store::helper("ffmpeg"));
+ 	command.args([
+ 		"-nostdin",
+ 		"-v",
+diff --git a/lib/av/src/video/ffmpeg_fallback.rs b/lib/av/src/video/ffmpeg_fallback.rs
+index 2eeb3a4..7944056 100644
+--- a/lib/av/src/video/ffmpeg_fallback.rs
++++ b/lib/av/src/video/ffmpeg_fallback.rs
+@@ -265,7 +265,7 @@ impl Drop for Decoder {
+ }
+ 
+ fn ffmpeg(path: &Path, start_secs: f64) -> Command {
+-	let mut command = Command::new("ffmpeg");
++	let mut command = Command::new(stencil_os::store::helper("ffmpeg"));
+ 	command
+ 		.args(["-v", "error", "-nostdin", "-ss"])
+ 		.arg(format!("{:.3}", start_secs.max(0.0)))
+@@ -657,7 +657,7 @@ fn publish_frame(shared: &Arc<Mutex<SharedState>>, frame: RgbaFrame, wake: Optio
+ 
+ /// Probes stream dimensions, FPS, duration, and codecs via `ffprobe` on `PATH`.
+ fn probe_with_ffprobe(path: &Path, stopping: &flume::Receiver<()>) -> Result<ProbedStream> {
+-	let mut command = Command::new("ffprobe");
++	let mut command = Command::new(stencil_os::store::helper("ffprobe"));
+ 	command
+ 		.args([
+ 			"-v",
+diff --git a/lib/os/src/lib.rs b/lib/os/src/lib.rs
+index 7fc6e43..965fc8e 100644
+--- a/lib/os/src/lib.rs
++++ b/lib/os/src/lib.rs
+@@ -12,7 +12,8 @@
+ //! interface addresses ([`net`]), the process's open-file limit on Unix
+ //! ([`open_files`]), the process macOS holds responsible for a program's
+ //! privacy permissions ([`responsibility`]), sshd's `StrictModes` rule for
+-//! who could have written a file ([`strict`]) and file system [`watch`]es.
++//! who could have written a file ([`strict`]), running from a package
++//! manager's [`store`] and file system [`watch`]es.
+ //!
+ //! None needs a main thread or an event loop: every call runs on any thread,
+ //! and watches deliver on threads of their own.
+@@ -54,6 +55,8 @@ mod runtime;
+ pub mod sid;
+ #[cfg(unix)]
+ pub mod signal;
++#[cfg(native)]
++pub mod store;
+ #[cfg(all(unix, hosts))]
+ pub mod strict;
+ pub mod trash;
+diff --git a/lib/os/src/store.rs b/lib/os/src/store.rs
+new file mode 100644
+index 0000000..4f2c552
+--- /dev/null
++++ b/lib/os/src/store.rs
+@@ -0,0 +1,169 @@
++//! Running from a package manager's store ([`in_store`]: Nix, Guix), where
++//! an executable is read-only, has another path in every version and is
++//! deleted some time after an upgrade.
++//!
++//! - [`stable_exe`] is the path to write down for later: a profile's link to
++//!   the executable, which an upgrade points at the next version.
++//! - [`helper`] finds the programs the package brings along
++//!   ([`set_helper_path`]), which such a system may have on no `PATH`.
++
++use std::{
++	env,
++	ffi::OsStr,
++	fs, io,
++	path::{Path, PathBuf},
++	sync::OnceLock,
++};
++
++use crate::{
++	path::{executable, which},
++	user,
++};
++
++/// Package managers' stores, whose paths change with every version of a
++/// package.
++const STORES: [&str; 2] = ["/nix/store", "/gnu/store"];
++
++/// The `PATH` value [`helper`] falls back to.
++static HELPERS: OnceLock<&'static str> = OnceLock::new();
++
++/// Whether `path` lies in a package manager's store.
++pub fn in_store(path: &Path) -> bool {
++	STORES.iter().any(|store| path.starts_with(store))
++}
++
++/// The path that runs this executable now and its next versions later.
++///
++/// This is what autostart entries, service files and scripts name, and what
++/// starts the installed version from a process that may be an older one. It
++/// is the executable's own path (canonical on Unix), except in a store: there
++/// it is the first link to a program of its name on `PATH` or in the usual
++/// profiles, if any.
++///
++/// # Errors
++/// The system can't say which executable this process runs.
++pub fn stable_exe() -> io::Result<PathBuf> {
++	let exe = env::current_exe()?;
++	// Windows has no store, and not every program reads its canonical paths.
++	if cfg!(windows) {
++		return Ok(exe);
++	}
++	let exe = exe.canonicalize()?;
++	if !in_store(&exe) {
++		return Ok(exe);
++	}
++	let path = env::var_os("PATH").unwrap_or_default();
++	let runs_from_store =
++		|link: &Path| executable(link) && fs::canonicalize(link).is_ok_and(|to| in_store(&to));
++	Ok(link_to(&exe, env::split_paths(&path).chain(profiles()), runs_from_store).unwrap_or(exe))
++}
++
++/// This process's executable when it runs from a store and `link` leads to
++/// it: until an upgrade, the program installed.
++pub fn own_link(link: &Path) -> Option<PathBuf> {
++	let own = env::current_exe().ok().filter(|exe| in_store(exe))?;
++	fs::canonicalize(link).ok().filter(|to| *to == own)
++}
++
++/// Where profiles link their programs, for a process whose `PATH` lacks them
++/// (a service's).
++fn profiles() -> impl Iterator<Item = PathBuf> {
++	let own = user::home().map(|home| home.join(".nix-profile/bin"));
++	let per_user =
++		user::name().map(|name| Path::new("/etc/profiles/per-user").join(name).join("bin"));
++	own.into_iter()
++		.chain(per_user)
++		.chain([PathBuf::from("/run/current-system/sw/bin")])
++}
++
++/// The first link of `exe`'s name in `dirs` that `runs_from_store`. A folder
++/// of the store itself (`nix shell` puts those on `PATH`) is as short-lived
++/// as `exe`.
++fn link_to(
++	exe: &Path,
++	dirs: impl Iterator<Item = PathBuf>,
++	runs_from_store: impl Fn(&Path) -> bool,
++) -> Option<PathBuf> {
++	let name = exe.file_name()?.to_str()?;
++	// nixpkgs' wrappers rename the program they start.
++	let name = name
++		.strip_prefix('.')
++		.and_then(|name| name.strip_suffix("-wrapped"))
++		.unwrap_or(name);
++	dirs
++		.filter(|dir| dir.is_absolute() && !in_store(dir))
++		.map(|dir| dir.join(name))
++		.find(|link| runs_from_store(link))
++}
++
++/// Has [`helper`] look in the folders of `path` (a `PATH` value) after the
++/// user's; the first call counts.
++pub fn set_helper_path(path: &'static str) {
++	let _ = HELPERS.set(path);
++}
++
++/// What to start `program` by: its name when `PATH` has it, else its path in
++/// the package's own folders ([`set_helper_path`]).
++///
++/// Those folders stay off this process's `PATH`, which the programs it starts
++/// would inherit.
++pub fn helper(program: &str) -> PathBuf {
++	let path = env::var_os("PATH").unwrap_or_default();
++	bundled(program, &path, HELPERS.get().copied().unwrap_or_default())
++		.unwrap_or_else(|| PathBuf::from(program))
++}
++
++/// `program` in the folders of `helpers`, unless `path` has it.
++fn bundled(program: &str, path: &OsStr, helpers: &str) -> Option<PathBuf> {
++	if which(program, path, None).is_some() {
++		return None;
++	}
++	which(program, OsStr::new(helpers), None)
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++	use std::os::unix::fs::PermissionsExt as _;
++
++	use super::*;
++
++	#[test]
++	fn a_store_executable_is_named_by_its_profile_link() {
++		let dirs = ["bin", "/nix/store/0abc-tool-1/bin", "/usr/bin", "/run/current-system/sw/bin"];
++		let link = |exe: &str, links: &[&str]| {
++			link_to(Path::new(exe), dirs.iter().map(PathBuf::from), |link| {
++				links.iter().any(|known| link == Path::new(known))
++			})
++		};
++		let exe = "/nix/store/0abc-tool-1/bin/tool";
++		let system = "/run/current-system/sw/bin/tool";
++		assert_eq!(link(exe, &[exe, "bin/tool", system]), Some(PathBuf::from(system)));
++		assert_eq!(
++			link("/nix/store/0abc-tool-1/bin/.tool-wrapped", &[system]).as_deref(),
++			Some(Path::new(system))
++		);
++		assert_eq!(link(exe, &[exe]), None, "only the store runs it");
++	}
++
++	#[test]
++	fn a_bundled_helper_runs_only_where_path_has_none() {
++		let tmp = tempfile::tempdir().expect("tmp");
++		let dir = |name: &str| {
++			let dir = tmp.path().join(name);
++			fs::create_dir(&dir).expect("dir");
++			dir
++		};
++		let (user, package) = (dir("user"), dir("package"));
++		let tool = package.join("dialog");
++		let add = |tool: &Path| {
++			fs::write(tool, "").expect("write");
++			fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).expect("mode");
++		};
++		let helpers = format!("{}:{}", tmp.path().join("gone").display(), package.display());
++		add(&tool);
++		assert_eq!(bundled("dialog", user.as_os_str(), &helpers), Some(tool));
++		assert_eq!(bundled("dialog", user.as_os_str(), ""), None, "no helpers built in");
++		add(&user.join("dialog"));
++		assert_eq!(bundled("dialog", user.as_os_str(), &helpers), None, "the user's own wins");
++	}
++}
+diff --git a/lib/platform/src/linux/agent.rs b/lib/platform/src/linux/agent.rs
+index fa351ad..0396a31 100644
+--- a/lib/platform/src/linux/agent.rs
++++ b/lib/platform/src/linux/agent.rs
+@@ -86,8 +86,7 @@ fn save(path: &Path, text: &str) -> Result<(), AgentError> {
+ /// See [`crate::register_login_agent`].
+ pub fn register(agent: &Agent) -> Result<(), AgentError> {
+ 	let path = entry_path(agent)?;
+-	let exe = std::env::current_exe()
+-		.and_then(fs::canonicalize)
++	let exe = stencil_os::store::stable_exe()
+ 		.map_err(|error| AgentError::Failed(format!("no executable path: {error}")))?;
+ 	let text = entry(&app_identity().name, &exe.to_string_lossy(), agent.args);
+ 	if let Some(dir) = path.parent() {
+diff --git a/lib/platform/src/linux/associations.rs b/lib/platform/src/linux/associations.rs
+index 45d5f5c..c7fc735 100644
+--- a/lib/platform/src/linux/associations.rs
++++ b/lib/platform/src/linux/associations.rs
+@@ -207,7 +207,7 @@ fn desktop_entry(app: &AppIdentity, exec: &str, mime_types: &str, hidden: bool)
+ #[cfg(feature = "associations")]
+ fn tool(program: &str, args: &[&str]) -> Result<(), HostError> {
+ 	let started = std::time::Instant::now();
+-	match Command::new(program)
++	match Command::new(stencil_os::store::helper(program))
+ 		.args(args)
+ 		.stdin(Stdio::null())
+ 		.stdout(Stdio::null())
+@@ -290,7 +290,7 @@ fn written(
+ 	app: &AppIdentity,
+ 	associations: &Associations,
+ ) -> Result<Vec<(PathBuf, String)>, HostError> {
+-	let exe = std::env::current_exe().map_err(|err| HostError::Failed(err.to_string()))?;
++	let exe = stencil_os::store::stable_exe().map_err(|err| HostError::Failed(err.to_string()))?;
+ 	let folders = associations.folders && folders_have_default(Env::current());
+ 	Ok(files(app, associations, &exe.to_string_lossy(), folders, &data_home()?))
+ }
+@@ -469,7 +469,7 @@ pub fn unregister(app: &AppIdentity, _associations: &Associations) -> Result<(),
+ #[cfg(feature = "associations")]
+ pub fn is_default_for_scheme(app: &AppIdentity, scheme: &str) -> bool {
+ 	let [url_entry, ..] = entries(app);
+-	Command::new("xdg-mime")
++	Command::new(stencil_os::store::helper("xdg-mime"))
+ 		.args(["query", "default", &format!("x-scheme-handler/{scheme}")])
+ 		.stdin(Stdio::null())
+ 		.stderr(Stdio::null())
+diff --git a/lib/platform/src/linux/desktop.rs b/lib/platform/src/linux/desktop.rs
+index 14e56d7..be64f51 100644
+--- a/lib/platform/src/linux/desktop.rs
++++ b/lib/platform/src/linux/desktop.rs
+@@ -68,7 +68,7 @@ const FILE_MANAGER_PATH: &str = "/org/freedesktop/FileManager1";
+ /// CPU renderer's software GL ([`crate::software_gl::scrub`]): what it opens
+ /// (a browser, a file manager) draws on the GPU.
+ fn spawn(program: &str, args: &[&str]) -> Result<(), HostError> {
+-	let mut child = crate::software_gl::scrub(&mut Command::new(program))
++	let mut child = crate::software_gl::scrub(&mut Command::new(stencil_os::store::helper(program)))
+ 		.args(args)
+ 		.stdin(Stdio::null())
+ 		.stdout(Stdio::null())
+diff --git a/lib/platform/src/linux/dialog.rs b/lib/platform/src/linux/dialog.rs
+index 8a2f815..dd3f7a2 100644
+--- a/lib/platform/src/linux/dialog.rs
++++ b/lib/platform/src/linux/dialog.rs
+@@ -115,7 +115,7 @@ impl Tool {
+ 	/// `zenity`, else `kdialog`, when either runs.
+ 	fn find() -> Option<Self> {
+ 		let runs = |program: &str| {
+-			Command::new(program)
++			Command::new(stencil_os::store::helper(program))
+ 				.arg("--version")
+ 				.stdin(Stdio::null())
+ 				.stdout(Stdio::null())
+@@ -146,7 +146,7 @@ impl Tool {
+ 		let program = self.program();
+ 		let _span = tracing::debug_span!("dialog", program).entered();
+ 		let started = std::time::Instant::now();
+-		let output = match Command::new(program)
++		let output = match Command::new(stencil_os::store::helper(program))
+ 			.args(args)
+ 			.stdin(Stdio::null())
+ 			.stderr(Stdio::null())
+diff --git a/lib/platform/src/locale.rs b/lib/platform/src/locale.rs
+index 49b200c..8b7159c 100644
+--- a/lib/platform/src/locale.rs
++++ b/lib/platform/src/locale.rs
+@@ -548,7 +548,7 @@ mod imp {
+ 			"X-Cinnamon" => Some(("org.cinnamon.desktop.interface", "clock-use-24h")),
+ 			_ => None,
+ 		})?;
+-		let output = std::process::Command::new("gsettings")
++		let output = std::process::Command::new(stencil_os::store::helper("gsettings"))
+ 			.args(["get", schema, key])
+ 			.stdin(std::process::Stdio::null())
+ 			.stderr(std::process::Stdio::null())
+diff --git a/lib/platform/src/webengine/engine.rs b/lib/platform/src/webengine/engine.rs
+index a14d11d..5a7db09 100644
+--- a/lib/platform/src/webengine/engine.rs
++++ b/lib/platform/src/webengine/engine.rs
+@@ -428,13 +428,14 @@ fn sandbox_runs() -> bool {
+ 	}
+ 	let _span = tracing::debug_span!("web_sandbox_probe").entered();
+ 	let started = std::time::Instant::now();
+-	let ran = Command::new("bwrap")
++	let ran = Command::new(stencil_os::store::helper("bwrap"))
+ 		.args(["--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--unshare-all", "true"])
+ 		.stdin(Stdio::null())
+ 		.stdout(Stdio::null())
+ 		.stderr(Stdio::null())
+ 		.status();
+ 	let proxy = set("DBUS_SESSION_BUS_ADDRESS").is_none()
++		|| stencil_os::store::helper("xdg-dbus-proxy").is_absolute()
+ 		|| set("PATH").is_some_and(|path| {
+ 			std::env::split_paths(&path).any(|dir| dir.join("xdg-dbus-proxy").is_file())
+ 		});

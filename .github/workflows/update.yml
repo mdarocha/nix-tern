@@ -1,0 +1,80 @@
+name: 🐦 Update Tern
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-tern
+
+env:
+  BRANCH: update-tern
+  SOURCE: package/source.json
+
+jobs:
+  update:
+    name: Update Tern
+    # A manual run from another branch would propose that branch's commits.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: mdarocha/nix-magic-setup@a6bf2d82a452b2b120fed48a1b6837729a03967c
+        with:
+          steps: install-nix
+
+      - name: Pin the latest release
+        run: python3 package/update.py --summary "$RUNNER_TEMP/summary.md"
+
+      # Checks on a pull request opened with GITHUB_TOKEN wait for "Approve workflows to run".
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          if git diff --quiet -- "$SOURCE"; then
+            exit 0
+          fi
+
+          version=$(jq -r .version "$SOURCE")
+          title="tern: update to $version"
+
+          # Anyone can open a pull request from a fork's branch of the same name.
+          pr=$(gh pr list --head "$BRANCH" --base main --json number,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')
+
+          # Someone may have fixed a patch on the branch; pushing would drop that.
+          if [ -n "$pr" ]; then
+            git fetch --depth=1 origin "$BRANCH"
+            if [ "$(git log -1 --format=%ae FETCH_HEAD)" != "$BOT_EMAIL" ]; then
+              echo "::notice::Pull request #$pr has commits from someone else, so it stays as it is until it is merged or closed"
+              exit 0
+            fi
+          fi
+
+          # Pushing the same version again would only restart the checks. flake.lock can still
+          # differ, because rust-overlay changes every day.
+          if git fetch --depth=1 origin "$BRANCH" && git diff --quiet FETCH_HEAD -- "$SOURCE"; then
+            echo "$BRANCH already has Tern $version"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "$BOT_EMAIL"
+            git switch -c "$BRANCH"
+            git commit -m "$title" -- "$SOURCE" flake.lock
+            git push --force origin "$BRANCH"
+          fi
+
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/summary.md"
+          else
+            # Without the label, creating the pull request fails.
+            gh label create automated --description "Made by automated tools" || true
+            gh pr create --head "$BRANCH" --base main --title "$title" \
+              --body-file "$RUNNER_TEMP/summary.md" --label automated
+          fi

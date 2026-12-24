@@ -1,0 +1,292 @@
+A systemd scope for each pane
+
+The session daemon moves itself into a scope of its own, but the programs in
+its panes stay in it. systemd-oomd ends whole cgroups, so one program that uses
+up the memory takes the daemon and every other pane with it.
+
+The daemon now starts a pane's program through `tern pane-scope`, which moves
+itself into app-so.stencil.tern.pane-<pid>.scope and becomes the program. The
+program starts in the daemon's scope, as before, where systemd refuses or takes
+longer than a second, and where the daemon has no scope of its own.
+
+diff --git a/app/tern/src/daemon/mod.rs b/app/tern/src/daemon/mod.rs
+index 12f6daf..1091888 100644
+--- a/app/tern/src/daemon/mod.rs
++++ b/app/tern/src/daemon/mod.rs
+@@ -747,6 +747,8 @@ pub mod omp;
+ pub mod open;
+ #[cfg(native)]
+ pub(crate) mod outbox;
++#[cfg(target_os = "linux")]
++pub mod pane_scope;
+ #[cfg(native)]
+ pub(crate) mod process;
+ pub mod procs;
+diff --git a/app/tern/src/daemon/pane_scope.rs b/app/tern/src/daemon/pane_scope.rs
+new file mode 100644
+index 0000000..78e3ba1
+--- /dev/null
++++ b/app/tern/src/daemon/pane_scope.rs
+@@ -0,0 +1,152 @@
++//! A systemd user scope for each pane's program (Linux).
++//!
++//! systemd-oomd ends a whole cgroup, so programs that stayed in the
++//! daemon's scope ([`super::scope`]) would take the daemon and every other
++//! pane with them once one of them used up the memory. The daemon starts a
++//! pane's program as `tern pane-scope PROGRAM [ARG…]` ([`launcher`]), which
++//! moves itself into `app-so.stencil.tern.pane-<pid>.scope` and becomes the
++//! program ([`main`]), under the same process id. So nothing the program
++//! starts is left behind in the daemon's scope, and the daemon's loop never
++//! waits for systemd. A tab with limits has a scope already
++//! ([`crate::sandbox`]).
++
++use std::{
++	ffi::OsString,
++	path::Path,
++	process::ExitCode,
++	time::{Duration, Instant},
++};
++
++use stencil_os::bounded::{self, Bounded};
++
++use super::scope;
++use crate::exec;
++
++/// The command [`launcher`] runs, `tern`'s first argument.
++pub const COMMAND: &str = "pane-scope";
++
++/// What a pane's scope's name starts with; its program's process id and
++/// `.scope` follow.
++const SCOPE: &str = "app-so.stencil.tern.pane-";
++
++/// The most a pane's program waits for its scope, which takes milliseconds:
++/// past it, it starts in the daemon's.
++const WAIT: Duration = Duration::from_secs(1);
++
++/// The most `busctl` may print: the job's object path.
++const ANSWER_LIMIT: usize = 4 << 10;
++
++/// The command line a pane's `program` runs under to get a scope of its
++/// own, `env` being set on top of `base_env` (`None`: this process's).
++///
++/// Empty when this daemon has no scope of its own to keep the program out
++/// of, and when there is no such program, which the terminal reports.
++pub(super) fn launcher(
++	program: &str,
++	env: &[(String, String)],
++	base_env: Option<&[(String, String)]>,
++	cwd: &Path,
++) -> Vec<String> {
++	if !scope::own_cgroup().is_some_and(|cgroup| daemon_scope(&cgroup).is_some()) {
++		return Vec::new();
++	}
++	// Looked up as `exec::command` will: without a `PATH`'s relative folders.
++	let from = program.contains('/').then_some(cwd);
++	let found = path_of(env)
++		.or_else(|| base_env.map_or_else(|| std::env::var_os("PATH"), path_of))
++		.and_then(|path| stencil_os::path::which(program, &path, from));
++	if found.is_none() {
++		return Vec::new();
++	}
++	// Names this very build even once an update replaced or removed its file.
++	vec![String::from("/proc/self/exe"), String::from(COMMAND)]
++}
++
++/// The `PATH` that `env` sets.
++fn path_of(env: &[(String, String)]) -> Option<OsString> {
++	env.iter()
++		.rfind(|(name, _)| name == "PATH")
++		.map(|(_, path)| path.into())
++}
++
++/// `tern pane-scope PROGRAM [ARG…]`: moves this process into a scope of its
++/// own and becomes the program, which runs in the daemon's scope as before
++/// where that fails.
++pub fn main() -> ExitCode {
++	let mut args = std::env::args_os().skip(2);
++	let Some(program) = args.next() else {
++		return ExitCode::from(2);
++	};
++	if let Some(cgroup) = scope::own_cgroup()
++		&& let Some(daemon) = daemon_scope(&cgroup)
++	{
++		enter(daemon);
++	}
++	let program = program.to_string_lossy();
++	match exec::command(&program) {
++		Ok(mut command) => exec::replace(command.args(args), &program),
++		Err(code) => code,
++	}
++}
++
++/// Moves this process out of the scope `daemon` into one of its own, by
++/// [`WAIT`] from now.
++fn enter(daemon: &str) {
++	let pid = std::process::id();
++	let unit = format!("{SCOPE}{pid}.scope");
++	let deadline = Instant::now() + WAIT;
++	let more: [&[&str]; 3] = [
++		&["Description", "s", "Tern pane"],
++		// Interactive shells ignore SIGTERM, and would hold up the logout.
++		&["SendSIGHUP", "b", "true"],
++		// Stopped in the reverse order: at logout the daemon goes first and
++		// saves its panes while their programs still run.
++		&["Before", "as", "1", daemon],
++	];
++	let start = |survive_oom| {
++		bounded::output(
++			scope::scope_call(&unit, pid, survive_oom, &more),
++			None,
++			deadline,
++			ANSWER_LIMIT,
++		)
++	};
++	let started = match start(true) {
++		// As in `leave_launcher`: systemd before 253.
++		Err(Bounded::Failed(why)) if why.contains("OOMPolicy") => start(false),
++		started => started,
++	};
++	if started.is_err() {
++		return;
++	}
++	// The service manager moves the process just after it answered.
++	let own = format!("/{unit}");
++	while !scope::own_cgroup().is_some_and(|now| now.ends_with(&own)) && Instant::now() < deadline {
++		std::thread::sleep(Duration::from_millis(1));
++	}
++}
++
++/// The session daemon's own scope, when `cgroup` is it. Its number is not
++/// always the daemon's process id: a daemon that took over from another
++/// ([`super::server`]) runs on in that one's scope.
++fn daemon_scope(cgroup: &str) -> Option<&str> {
++	let (_, unit) = cgroup.rsplit_once('/')?;
++	(unit.starts_with(scope::SCOPE) && unit.ends_with(".scope")).then_some(unit)
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[test]
++	fn only_a_daemon_in_its_own_scope_gives_panes_theirs() {
++		let at =
++			|unit: &str| format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}");
++		let own = "app-so.stencil.tern.daemon-4312.scope";
++		assert_eq!(daemon_scope(&at(own)), Some(own));
++		assert_eq!(daemon_scope(&at("app-so.stencil.tern.pane-4313.scope")), None);
++		assert_eq!(daemon_scope(&at("tern-daemon.service")), None);
++		assert_eq!(daemon_scope("/user.slice/user-1000.slice/session-5.scope"), None);
++		assert_eq!(daemon_scope("/"), None);
++	}
++}
+diff --git a/app/tern/src/daemon/scope.rs b/app/tern/src/daemon/scope.rs
+index a2546ea..b787643 100644
+--- a/app/tern/src/daemon/scope.rs
++++ b/app/tern/src/daemon/scope.rs
+@@ -18,7 +18,7 @@ use std::{
+ 
+ /// What the daemon's scope's name starts with; its process id and
+ /// `.scope` follow.
+-const SCOPE: &str = "app-so.stencil.tern.daemon-";
++pub(super) const SCOPE: &str = "app-so.stencil.tern.daemon-";
+ 
+ /// How long the move may take to show in `/proc/self/cgroup` once the
+ /// service manager accepted it: it moves the process as it runs the job,
+@@ -87,6 +87,22 @@ pub(super) fn leave_launcher() {
+ /// one of its processes for memory; systemd's default stops it, and so the
+ /// daemon and every pane, over one program.
+ fn start_scope(unit: &str, pid: u32, survive_oom: bool) -> io::Result<Output> {
++	scope_call(unit, pid, survive_oom, &[&["Description", "s", "Tern session daemon"]])
++		.stdin(Stdio::null())
++		.output()
++}
++
++/// The `busctl` call [`start_scope`] makes, for a scope that also has the
++/// properties `more`, each its name, D-Bus type and value.
++pub(super) fn scope_call(unit: &str, pid: u32, survive_oom: bool, more: &[&[&str]]) -> Command {
++	let pid = pid.to_string();
++	let pids = ["PIDs", "au", "1", &pid];
++	let mut properties: Vec<&[&str]> =
++		vec![&pids, &["Slice", "s", "app.slice"], &["CollectMode", "s", "inactive-or-failed"]];
++	if survive_oom {
++		properties.push(&["OOMPolicy", "s", "continue"]);
++	}
++	properties.extend(more);
+ 	let mut call = Command::new("busctl");
+ 	call
+ 		.env("XDG_RUNTIME_DIR", stencil_os::user::runtime_dir())
+@@ -100,25 +116,15 @@ fn start_scope(unit: &str, pid: u32, survive_oom: bool) -> io::Result<Output> {
+ 			"StartTransientUnit",
+ 			"ssa(sv)a(sa(sv))",
+ 		])
+-		.arg(unit)
+-		.arg("fail");
+-	if survive_oom {
+-		call.args(["5", "OOMPolicy", "s", "continue"]);
+-	} else {
+-		call.arg("4");
+-	}
++		.args([unit, "fail"])
++		.arg(properties.len().to_string())
++		.args(properties.concat())
++		.arg("0");
+ 	call
+-		.args(["PIDs", "au", "1"])
+-		.arg(pid.to_string())
+-		.args(["Slice", "s", "app.slice"])
+-		.args(["Description", "s", "Tern session daemon"])
+-		.args(["CollectMode", "s", "inactive-or-failed", "0"])
+-		.stdin(Stdio::null())
+-		.output()
+ }
+ 
+ /// This process's cgroup, as systemd tracks it ([`systemd_cgroup`]).
+-fn own_cgroup() -> Option<String> {
++pub(super) fn own_cgroup() -> Option<String> {
+ 	let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+ 	systemd_cgroup(&cgroups).map(str::to_owned)
+ }
+@@ -165,6 +171,8 @@ mod tests {
+ 		assert!(leaves(&at("app-so.stencil.tern@0f3c3b1e.service")));
+ 		assert!(leaves(&at("app-gnome-so.stencil.tern-4312.scope")));
+ 		assert!(leaves(&at("app-so.stencil.tern.login@autostart.service")));
++		// So is the scope of a pane that runs another daemon.
++		assert!(leaves(&at("app-so.stencil.tern.pane-4313.scope")));
+ 		assert!(leaves(&format!(
+ 			"{USER}/app.slice/app-org.gnome.Terminal.slice/vte-spawn-1c2d.scope"
+ 		)));
+diff --git a/app/tern/src/daemon/server.rs b/app/tern/src/daemon/server.rs
+index 5275353..434feeb 100644
+--- a/app/tern/src/daemon/server.rs
++++ b/app/tern/src/daemon/server.rs
+@@ -4267,6 +4267,12 @@ impl Daemon {
+ 		// Tern's omp, once installed, is the `omp` every pane runs.
+ 		#[cfg(desktop)]
+ 		crate::managed::pane_path(&mut env, base_env.as_deref());
++		#[cfg(target_os = "linux")]
++		let sandbox = if sandbox.is_empty() {
++			super::pane_scope::launcher(&program, &env, base_env.as_deref(), &cwd)
++		} else {
++			sandbox
++		};
+ 		let launcher: Vec<&str> = sandbox.iter().map(String::as_str).collect();
+ 		let options = SpawnOptions {
+ 			program:           &program,
+diff --git a/app/tern/src/main.rs b/app/tern/src/main.rs
+index 6b8fb44..57ea0ff 100644
+--- a/app/tern/src/main.rs
++++ b/app/tern/src/main.rs
+@@ -137,6 +137,12 @@ fn main() -> ExitCode {
+ 	{
+ 		return tern::view::app::main();
+ 	}
++	// Ahead of everything else: a pane's program waits for it, and gets the
++	// process as the daemon made it.
++	#[cfg(target_os = "linux")]
++	if command.as_deref() == Some(tern::daemon::pane_scope::COMMAND) {
++		return tern::daemon::pane_scope::main();
++	}
+ 	// The launch timing starts here, not in the runtime's `main`: the
+ 	// window's startup timeline counts the waits below too
+ 	// (`stencil_window::perf`).

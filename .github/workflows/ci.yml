@@ -1,0 +1,43 @@
+name: ✅ Lint & test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  # The run ID is unique, so only runs of a pull request cancel each other.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7.0.1
+      # Compiling Tern's largest crate takes about as much memory as the runner has.
+      # Before the setup, which gives almost all free disk space to /nix.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /swapfile-tern
+          sudo chmod 600 /swapfile-tern
+          sudo mkswap /swapfile-tern
+          sudo swapon /swapfile-tern
+      # v2.2.0 has no Cachix inputs; use the next release's tag once it is out.
+      - uses: mdarocha/nix-magic-setup@a6bf2d82a452b2b120fed48a1b6837729a03967c
+        with:
+          free-up-all-storage: true
+          cachix-name: ${{ vars.CACHIX_CACHE }}
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # Pushing only from main would build every merged update twice.
+          cachix-skip-push: false
+
+      - run: nix flake check --print-build-logs
