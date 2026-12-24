@@ -46,4 +46,4 @@ nix build .#checks.x86_64-linux.vm         # opens a Tern window in a NixOS VM; 
 
 `nix flake check --no-build` fails with "path is not valid" when the inputs of `dev/` aren't in the store yet. Evaluate a check first.
 
-The VM test needs KVM to finish in reasonable time. Without it, pass `--option system-features "kvm nixos-test benchmark big-parallel"` to use slow emulation.
+Without KVM, pass `--option system-features "kvm nixos-test benchmark big-parallel"` to run the VM test in slower emulation, which takes a few minutes.
