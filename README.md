@@ -2,11 +2,14 @@
 
 # nix-tern
 
-[Tern](https://stencil.so/tern), a terminal workspace, built from source and patched to work well on NixOS, with a NixOS module. For x86_64-linux.
+An unofficial Nix flake for [Tern](https://stencil.so/tern), the terminal workspace by Stencil. It builds [the official source code](https://github.com/stencil-hq/tern) with a few [patches](#patches) for NixOS, and has a NixOS module. For x86_64-linux.
 
-Tern is made by [Stencil](https://github.com/stencil-hq/tern). This repository is unofficial: report problems with the package, the module or the patches here, not to Stencil.
+> [!NOTE]
+> Stencil isn't involved in this flake. Report problems you have with it [here](https://github.com/mdarocha/nix-tern/issues), even if they look like bugs in Tern, because the patches can cause them.
 
 ## Patches
+
+These are the only changes to Tern's source code. They were written for this flake and aren't part of Tern.
 
 | Patch                                                      | What it does                                                                                                                                                           | Why                                                                                                                             |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
