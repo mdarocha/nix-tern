@@ -117,6 +117,16 @@ pkgs.testers.runNixOSTest {
           for entry in ["so.stencil.tern.desktop", handler]:
               machine.succeed(f"grep '^Exec=tern\\b' /run/current-system/sw/share/applications/{entry}")
 
+      with subtest("crash reports are sent only when the setting is on"):
+          crashes = "/home/${user}/.local/state/tern/logs/crashes"
+          machine.succeed(as_user(f"mkdir -p {crashes} && tern crash-report send"))
+          # The sender takes its lock before it looks for reports.
+          machine.fail(f"test -e {crashes}/send.lock")
+          machine.succeed(as_user(f"mkdir -p ~/.config/tern && echo '{{\"crash_reports\": true}}' > {USER_SETTINGS}"))
+          machine.succeed(as_user("tern crash-report send"))
+          machine.succeed(f"test -e {crashes}/send.lock")
+          machine.succeed(f"rm {USER_SETTINGS}")
+
       with subtest("the managed settings are in /etc"):
           managed = json.loads(machine.succeed("cat /etc/tern/settings.json"))
           assert managed["font_size"] == ${toString fontSize}, managed

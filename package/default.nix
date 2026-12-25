@@ -77,6 +77,7 @@ rustPlatform.buildRustPackage {
     ./patches/managed-settings.patch
     ./patches/nix-store.patch
     ./patches/pane-scopes.patch
+    ./patches/crash-reports.patch
   ];
 
   nativeBuildInputs = [

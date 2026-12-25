@@ -1,0 +1,29 @@
+Crash reports off by default
+
+Send crash reports is off until the user turns it on. The process that sends
+them takes its default from the setting, instead of having one of its own.
+
+diff --git a/app/tern/src/settings.rs b/app/tern/src/settings.rs
+index 2e8d4f726..b7fdb6dc9 100644
+--- a/app/tern/src/settings.rs
++++ b/app/tern/src/settings.rs
+@@ -1034,7 +1034,7 @@ pub struct Settings {
+ 	/// Send crash reports); off, they stay on disk unsent.
+ 	/// `TERN_CRASH_REPORTS=0|1` overrides it.
+ 	#[side(host | viewer)]
+-	pub crash_reports:           bool = true,
++	pub crash_reports:           bool = false,
+ 	/// Tern profiles itself in short random windows while the user is
+ 	/// active and keeps the aggregates in `perf.db` in the logs folder
+ 	/// (`crate::background_profile`; Settings › Advanced › Background
+@@ -1548,9 +1548,8 @@ impl Settings {
+ 			crash_reports: bool,
+ 		}
+ 		impl Default for Saved {
+-			/// On, as in [`Settings::default`].
+ 			fn default() -> Self {
+-				Self { crash_reports: true }
++				Self { crash_reports: Settings::default().crash_reports }
+ 			}
+ 		}
+ 		saved::<Saved>().crash_reports
