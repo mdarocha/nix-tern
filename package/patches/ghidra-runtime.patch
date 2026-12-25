@@ -1,0 +1,138 @@
+Ghidra JDK and Python settings
+
+Ghidra's install directory has a setting, but its JDK is only read from
+JAVA_HOME and its Python only from a venv that Tern creates itself. A package
+manager that brings both can't name them without changing the environment of
+every program.
+
+- disasm.ghidra_java_home names a JDK 25+ home, and disasm.ghidra_python an
+  interpreter with pyghidra. Both are only in settings.json.
+- As with ghidra_install_dir, a path that doesn't work is an error: Tern
+  doesn't look for another one or download it.
+- Empty, the default, changes nothing.
+
+diff --git a/app/tern/src/settings/disasm.rs b/app/tern/src/settings/disasm.rs
+index fc6552d..8be97d9 100644
+--- a/app/tern/src/settings/disasm.rs
++++ b/app/tern/src/settings/disasm.rs
+@@ -50,6 +50,11 @@ pub struct DisasmSettings {
+ 	pub ida_python:            String,
+ 	/// Explicit Ghidra 12+ install directory. Empty = auto-detect / provision.
+ 	pub ghidra_install_dir:    String,
++	/// Explicit JDK 25+ home for Ghidra. Empty = `$JAVA_HOME` / provision.
++	pub ghidra_java_home:      String,
++	/// Explicit Python interpreter for Ghidra (`pyghidra`). Empty = managed
++	/// venv.
++	pub ghidra_python:         String,
+ 	/// Allow automatic provisioning of Ghidra + JDK + PyGhidra when no IDA is
+ 	/// found.
+ 	pub auto_provision_ghidra: bool = true,
+@@ -99,6 +104,8 @@ impl DisasmSettings {
+ 			ida_install_dir: opt_path(&self.ida_install_dir),
+ 			ida_python: opt_path(&self.ida_python),
+ 			ghidra_install_dir: opt_path(&self.ghidra_install_dir),
++			ghidra_java_home: opt_path(&self.ghidra_java_home),
++			ghidra_python: opt_path(&self.ghidra_python),
+ 			binja_install_dir: opt_path(&self.binja_install_dir),
+ 			binja_python: opt_path(&self.binja_python),
+ 			store_root,
+diff --git a/lib/disasm/src/ghidra.rs b/lib/disasm/src/ghidra.rs
+index 310e719..45d02ea 100644
+--- a/lib/disasm/src/ghidra.rs
++++ b/lib/disasm/src/ghidra.rs
+@@ -713,6 +713,9 @@ fn ensure_jdk(
+ 	on_progress: &(dyn Fn(ProgressEvent) + Send + Sync),
+ ) -> Result<PathBuf> {
+ 	emit(on_progress, "Locating JDK 25", "Checking JAVA_HOME and managed JDK", None);
++	if let Some(configured) = config.ghidra_java_home.as_deref() {
++		return configured_jdk(configured);
++	}
+ 
+ 	if let Some(env_home) = env_path("JAVA_HOME") {
+ 		let home = resolve_path(&env_home);
+@@ -1108,6 +1111,10 @@ fn ensure_pyghidra_venv(
+ 	install_dir: &Path,
+ 	on_progress: &(dyn Fn(ProgressEvent) + Send + Sync),
+ ) -> Result<PathBuf> {
++	if let Some(configured) = config.ghidra_python.as_deref() {
++		return configured_python(configured);
++	}
++
+ 	emit(on_progress, "Locating PyGhidra", "Checking bundled wheels and venv", None);
+ 	let (dist, version) = find_bundled_pyghidra_wheel(install_dir)?;
+ 	let key = format!("{version}\n{}", install_dir.display());
+@@ -1226,6 +1233,33 @@ fn ensure_pyghidra_venv(
+ 	Ok(prefer_windowless_python(python_in_venv))
+ }
+ 
++// ---------------------------------------------------------------------------
++// Configured JDK and Python
++// ---------------------------------------------------------------------------
++
++/// The JDK `ghidra_java_home` names. Authoritative: a bad path is an error, not
++/// a reason to provision another JDK.
++fn configured_jdk(path: &Path) -> Result<PathBuf> {
++	let home = resolve_path(path);
++	if is_suitable_jdk(&home) {
++		return Ok(home);
++	}
++	Err(DisasmError::Unavailable(format!("ghidra_java_home {} is not a JDK 25+", home.display())))
++}
++
++/// The interpreter `ghidra_python` names, authoritative as
++/// [`configured_jdk`]'s is.
++fn configured_python(path: &Path) -> Result<PathBuf> {
++	let python = resolve_path(path);
++	if os_path::executable(&python) {
++		return Ok(python);
++	}
++	Err(DisasmError::Unavailable(format!(
++		"ghidra_python {} is not an executable file",
++		python.display()
++	)))
++}
++
+ #[cfg(test)]
+ mod tests {
+ 	use super::*;
+@@ -1276,6 +1310,23 @@ mod tests {
+ 		assert_eq!(result.provisionable, host_supported());
+ 	}
+ 
++	#[test]
++	fn configured_jdk_and_python_are_authoritative() {
++		let tmp = tempfile::tempdir().expect("tempdir");
++		let missing = tmp.path().join("missing");
++		let cfg = BackendConfig {
++			ghidra_java_home: Some(missing.clone()),
++			ghidra_python: Some(missing),
++			auto_provision_ghidra: true,
++			..Default::default()
++		};
++		assert!(matches!(ensure_jdk(&cfg, &|_| {}), Err(DisasmError::Unavailable(_))));
++		assert!(matches!(
++			ensure_pyghidra_venv(&cfg, tmp.path(), &|_| {}),
++			Err(DisasmError::Unavailable(_))
++		));
++	}
++
+ 	#[test]
+ 	fn natural_sort_orders_numeric_versions() {
+ 		assert_eq!(cmp_natural("jdk-25.0.10", "jdk-25.0.2"), Ordering::Greater);
+diff --git a/lib/disasm/src/types.rs b/lib/disasm/src/types.rs
+index 198d1a3..09a948b 100644
+--- a/lib/disasm/src/types.rs
++++ b/lib/disasm/src/types.rs
+@@ -138,6 +138,12 @@ pub struct BackendConfig {
+ 	/// Explicit Ghidra 12+ install directory.
+ 	#[serde(default)]
+ 	pub ghidra_install_dir:    Option<PathBuf>,
++	/// Explicit JDK 25+ home for Ghidra.
++	#[serde(default)]
++	pub ghidra_java_home:      Option<PathBuf>,
++	/// Explicit Python interpreter for Ghidra (`pyghidra`).
++	#[serde(default)]
++	pub ghidra_python:         Option<PathBuf>,
+ 	/// Explicit Binary Ninja install directory or `.app` bundle.
+ 	#[serde(default)]
+ 	pub binja_install_dir:     Option<PathBuf>,

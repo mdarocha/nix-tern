@@ -46,8 +46,13 @@ in
       auto_update = false;
       # omp and other tools, downloaded into the home directory as binaries for other distributions.
       update_tools = false;
-      # The Ghidra and JDK it downloads don't run on NixOS.
-      disasm.auto_provision_ghidra = false;
+      disasm = {
+        # The Ghidra and JDK it downloads don't run on NixOS.
+        auto_provision_ghidra = false;
+        ghidra_install_dir = "${pkgs.ghidra}/lib/ghidra";
+        ghidra_java_home = "${pkgs.openjdk25}/lib/openjdk";
+        ghidra_python = (pkgs.python3.withPackages (ps: [ ps.pyghidra ])).interpreter;
+      };
     };
 
     environment = {
