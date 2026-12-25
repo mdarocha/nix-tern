@@ -36,27 +36,39 @@ let
 
   overridden = {
     auto_update = true;
+    disasm.ghidra_install_dir = "/opt/ghidra";
     git.auto_fetch_minutes = 15;
+  };
+
+  disasm = {
+    auto_provision_ghidra = false;
+    ghidra_install_dir = "${pkgs.ghidra}/lib/ghidra";
+    ghidra_java_home = "${pkgs.openjdk25}/lib/openjdk";
+    ghidra_python = (pkgs.python3.withPackages (ps: [ ps.pyghidra ])).interpreter;
   };
 in
 assert lib.assertMsg (
   toplevel [ module ] == toplevel [ ]
 ) "the module changes the system when Tern is disabled";
 pkgs.runCommand "tern-module" { nativeBuildInputs = [ pkgs.jq ]; } ''
-  jq --exit-status '. == {
+  jq --exit-status --argjson disasm ${lib.escapeShellArg (builtins.toJSON disasm)} '. == {
     auto_update: false,
     first_run_prompts: false,
     update_tools: false,
-    disasm: { auto_provision_ghidra: false }
+    disasm: $disasm
   }' ${settingsFile { }}
 
-  jq --exit-status '. == {
+  jq --exit-status --argjson disasm ${lib.escapeShellArg (builtins.toJSON disasm)} '. == {
     auto_update: true,
     first_run_prompts: false,
     update_tools: false,
-    disasm: { auto_provision_ghidra: false },
+    disasm: ($disasm + { ghidra_install_dir: "/opt/ghidra" }),
     git: { auto_fetch_minutes: 15 }
   }' ${settingsFile overridden}
+
+  test -e ${disasm.ghidra_install_dir}/Ghidra/Features/PyGhidra/lib/PyGhidra.jar
+  grep --quiet '^JAVA_VERSION="25' ${disasm.ghidra_java_home}/release
+  ${disasm.ghidra_python} -c 'import pyghidra'
 
   touch $out
 ''

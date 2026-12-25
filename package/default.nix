@@ -78,6 +78,7 @@ rustPlatform.buildRustPackage {
     ./patches/nix-store.patch
     ./patches/pane-scopes.patch
     ./patches/crash-reports.patch
+    ./patches/ghidra-runtime.patch
   ];
 
   nativeBuildInputs = [

@@ -17,6 +17,7 @@ These are the only changes to Tern's source code. They were written for this fla
 | [Nix store](package/patches/nix-store.patch)               | Tern writes the path of its link in the system profile into autostart entries and services, finds the tools it needs without a wrapper, and knows that Nix updates it. | The store path changes with every version, and garbage collection deletes the old one.                                          |
 | [Pane scopes](package/patches/pane-scopes.patch)           | Each pane's program gets its own systemd scope.                                                                                                                        | Otherwise all panes share the scope of Tern's session daemon, and systemd-oomd kills all of them when one uses too much memory. |
 | [Crash reports](package/patches/crash-reports.patch)       | Tern doesn't send crash reports to Stencil by default.                                                                                                                 | They contain recent log lines and system details, and Stencil can't fix problems of a patched build.                            |
+| [Ghidra runtime](package/patches/ghidra-runtime.patch)     | Settings name the JDK and the Python that Tern runs Ghidra with.                                                                                                       | Tern otherwise needs `JAVA_HOME` in its environment, and a Python environment that it creates itself.                           |
 
 ### Crash reports
 
@@ -77,12 +78,15 @@ nix.settings = {
 
 A key in `programs.tern.settings` wins over the user's own value, and Tern undoes changes to it. All other settings can still be changed in Tern. The module sets these defaults, which you can override:
 
-| Setting                        | Default | Why                                                                                                      |
-| ------------------------------ | ------- | -------------------------------------------------------------------------------------------------------- |
-| `auto_update`                  | `false` | Tern can't replace itself in the Nix store.                                                              |
-| `update_tools`                 | `false` | Tern would keep downloading new versions of omp and the other tools it manages into the home directory.  |
-| `disasm.auto_provision_ghidra` | `false` | The Ghidra and JDK that Tern downloads don't run on NixOS.                                               |
-| `first_run_prompts`            | `false` | The first window would offer to install omp and to sign in to Stencil. Both stay in the command palette. |
+| Setting                        | Default                             | Why                                                                                                      |
+| ------------------------------ | ----------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `auto_update`                  | `false`                             | Tern can't replace itself in the Nix store.                                                              |
+| `update_tools`                 | `false`                             | Tern would keep downloading new versions of omp and the other tools it manages into the home directory.  |
+| `disasm.auto_provision_ghidra` | `false`                             | The Ghidra and JDK that Tern downloads don't run on NixOS.                                               |
+| `disasm.ghidra_install_dir`    | Ghidra from nixpkgs                 | Tern doesn't find Ghidra in the Nix store.                                                               |
+| `disasm.ghidra_java_home`      | JDK 25 from nixpkgs                 | Ghidra needs it, and Tern would only look in `JAVA_HOME`.                                                |
+| `disasm.ghidra_python`         | Python with `pyghidra` from nixpkgs | Tern would create a Python environment in the home directory.                                            |
+| `first_run_prompts`            | `false`                             | The first window would offer to install omp and to sign in to Stencil. Both stay in the command palette. |
 
 ### What stays mutable
 
