@@ -1,6 +1,6 @@
 # nix-tern
 
-Builds [Tern](https://github.com/stencil-hq/tern) from source with three patches and exports a NixOS module.
+An unofficial flake that builds Stencil's [Tern](https://github.com/stencil-hq/tern) from source with a few patches, and exports a NixOS module.
 
 - `package/`: the package, its pinned version (`source.json`), the patches, and `update.py`, which a daily workflow runs.
 - `modules/nixos.nix`: `programs.tern`.

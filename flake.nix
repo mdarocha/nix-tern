@@ -1,5 +1,5 @@
 {
-  description = "Tern, Stencil's terminal workspace, built from source for NixOS";
+  description = "Unofficial flake that builds Stencil's Tern terminal from source, with patches for NixOS";
 
   nixConfig = {
     extra-substituters = [ "https://nix-tern.cachix.org" ];
