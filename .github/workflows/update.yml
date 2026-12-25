@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: mdarocha/nix-magic-setup@a6bf2d82a452b2b120fed48a1b6837729a03967c
+      - uses: mdarocha/nix-magic-setup@v2.3.0
         with:
           steps: install-nix
 

@@ -31,8 +31,7 @@ jobs:
           sudo chmod 600 /swapfile-tern
           sudo mkswap /swapfile-tern
           sudo swapon /swapfile-tern
-      # v2.2.0 has no Cachix inputs; use the next release's tag once it is out.
-      - uses: mdarocha/nix-magic-setup@a6bf2d82a452b2b120fed48a1b6837729a03967c
+      - uses: mdarocha/nix-magic-setup@v2.3.0
         with:
           free-up-all-storage: true
           cachix-name: ${{ vars.CACHIX_CACHE }}
