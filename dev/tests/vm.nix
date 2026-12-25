@@ -100,7 +100,7 @@ pkgs.testers.runNixOSTest {
 
 
       def pane_scope(pid):
-          machine.wait_until_succeeds(f"grep '/{PANE_SCOPE}[^/]*\\.scope$' /proc/{pid}/cgroup")
+          machine.wait_until_succeeds(f"grep '/{PANE_SCOPE}[^/]*\\.scope$' /proc/{pid}/cgroup", timeout=60)
           return machine.succeed(f"cat /proc/{pid}/cgroup").strip().rsplit("/", 1)[1]
 
 
@@ -148,6 +148,15 @@ pkgs.testers.runNixOSTest {
 
           machine.succeed(as_user("grim /tmp/window.png"))
           machine.copy_from_machine("/tmp/window.png")
+
+      # Unlike `tern new`, a window starts login shells, whose PATH has no programs on NixOS.
+      with subtest("a shell opened in the window has its own scope"):
+          # The shell opens at once, but the command waits for the window to settle, which it doesn't do here.
+          machine.execute(ctl("split right"))
+          shell = shell_pid(reply("state")["focused"]["id"])
+          arguments = machine.succeed(f"cat /proc/{shell}/cmdline").split("\0")
+          assert "-l" in arguments, arguments
+          pane_scope(shell)
 
       with subtest("Tern asks nothing at first launch"):
           account = reply("state")["account"]
