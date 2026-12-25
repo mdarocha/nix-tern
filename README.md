@@ -16,6 +16,11 @@ These are the only changes to Tern's source code. They were written for this fla
 | [Managed settings](package/patches/managed-settings.patch) | Tern reads `/etc/tern/settings.json` on top of the user's settings, and never writes its values to the user's file.                                                    | Tern saves changes to its own `settings.json`, so that file can't be a link to the Nix store.                                   |
 | [Nix store](package/patches/nix-store.patch)               | Tern writes the path of its link in the system profile into autostart entries and services, finds the tools it needs without a wrapper, and knows that Nix updates it. | The store path changes with every version, and garbage collection deletes the old one.                                          |
 | [Pane scopes](package/patches/pane-scopes.patch)           | Each pane's program gets its own systemd scope.                                                                                                                        | Otherwise all panes share the scope of Tern's session daemon, and systemd-oomd kills all of them when one uses too much memory. |
+| [Crash reports](package/patches/crash-reports.patch)       | Tern doesn't send crash reports to Stencil by default.                                                                                                                 | They contain recent log lines and system details, and Stencil can't fix problems of a patched build.                            |
+
+### Crash reports
+
+When Tern crashes or freezes, it writes a report to `~/.local/state/tern/logs/crashes`. Upstream's build sends it to Stencil, with recent log lines and details of your system and GPU. This package doesn't, unless you turn on **Send crash reports** in Tern's settings or set `programs.tern.settings.crash_reports = true`.
 
 ## Setup
 
