@@ -10,10 +10,10 @@ program starts in the daemon's scope, as before, where systemd refuses or takes
 longer than a second, and where the daemon has no scope of its own.
 
 diff --git a/app/tern/src/daemon/mod.rs b/app/tern/src/daemon/mod.rs
-index 12f6daf..1091888 100644
+index 26f5f60c3..5c5b1ecb7 100644
 --- a/app/tern/src/daemon/mod.rs
 +++ b/app/tern/src/daemon/mod.rs
-@@ -747,6 +747,8 @@ pub mod omp;
+@@ -750,6 +750,8 @@ pub mod omp;
  pub mod open;
  #[cfg(native)]
  pub(crate) mod outbox;
@@ -24,7 +24,7 @@ index 12f6daf..1091888 100644
  pub mod procs;
 diff --git a/app/tern/src/daemon/pane_scope.rs b/app/tern/src/daemon/pane_scope.rs
 new file mode 100644
-index 0000000..78e3ba1
+index 000000000..78e3ba148
 --- /dev/null
 +++ b/app/tern/src/daemon/pane_scope.rs
 @@ -0,0 +1,152 @@
@@ -181,10 +181,19 @@ index 0000000..78e3ba1
 +	}
 +}
 diff --git a/app/tern/src/daemon/scope.rs b/app/tern/src/daemon/scope.rs
-index a2546ea..b787643 100644
+index a2546ea09..6c98c1d6e 100644
 --- a/app/tern/src/daemon/scope.rs
 +++ b/app/tern/src/daemon/scope.rs
-@@ -18,7 +18,7 @@ use std::{
+@@ -11,14 +11,16 @@
+ //! starts, before it starts any program ([`leave_launcher`]).
+ 
+ use std::{
++	ffi::OsStr,
+ 	io,
++	path::PathBuf,
+ 	process::{Command, Output, Stdio},
+ 	time::{Duration, Instant},
+ };
  
  /// What the daemon's scope's name starts with; its process id and
  /// `.scope` follow.
@@ -193,10 +202,11 @@ index a2546ea..b787643 100644
  
  /// How long the move may take to show in `/proc/self/cgroup` once the
  /// service manager accepted it: it moves the process as it runs the job,
-@@ -87,6 +87,22 @@ pub(super) fn leave_launcher() {
+@@ -87,7 +89,23 @@ pub(super) fn leave_launcher() {
  /// one of its processes for memory; systemd's default stops it, and so the
  /// daemon and every pane, over one program.
  fn start_scope(unit: &str, pid: u32, survive_oom: bool) -> io::Result<Output> {
+-	let mut call = Command::new("busctl");
 +	scope_call(unit, pid, survive_oom, &[&["Description", "s", "Tern session daemon"]])
 +		.stdin(Stdio::null())
 +		.output()
@@ -213,10 +223,11 @@ index a2546ea..b787643 100644
 +		properties.push(&["OOMPolicy", "s", "continue"]);
 +	}
 +	properties.extend(more);
- 	let mut call = Command::new("busctl");
++	let mut call = Command::new(busctl());
  	call
  		.env("XDG_RUNTIME_DIR", stencil_os::user::runtime_dir())
-@@ -100,25 +116,15 @@ fn start_scope(unit: &str, pid: u32, survive_oom: bool) -> io::Result<Output> {
+ 		.args([
+@@ -100,25 +118,26 @@ fn start_scope(unit: &str, pid: u32, survive_oom: bool) -> io::Result<Output> {
  			"StartTransientUnit",
  			"ssa(sv)a(sa(sv))",
  		])
@@ -239,6 +250,17 @@ index a2546ea..b787643 100644
 -		.args(["CollectMode", "s", "inactive-or-failed", "0"])
 -		.stdin(Stdio::null())
 -		.output()
++}
++
++/// Where `busctl` is: on this process's `PATH`, else in the directories
++/// programs get before the login shell answers. A login shell's pane starts
++/// with the system's default `PATH`, which holds no programs on NixOS.
++fn busctl() -> PathBuf {
++	let find = |path: &OsStr| stencil_os::path::which("busctl", path, None);
++	std::env::var_os("PATH")
++		.and_then(|path| find(&path))
++		.or_else(|| find(OsStr::new(stencil_login::env::fallback_path())))
++		.unwrap_or_else(|| PathBuf::from("busctl"))
  }
  
  /// This process's cgroup, as systemd tracks it ([`systemd_cgroup`]).
@@ -247,7 +269,7 @@ index a2546ea..b787643 100644
  	let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
  	systemd_cgroup(&cgroups).map(str::to_owned)
  }
-@@ -165,6 +171,8 @@ mod tests {
+@@ -165,6 +184,8 @@ mod tests {
  		assert!(leaves(&at("app-so.stencil.tern@0f3c3b1e.service")));
  		assert!(leaves(&at("app-gnome-so.stencil.tern-4312.scope")));
  		assert!(leaves(&at("app-so.stencil.tern.login@autostart.service")));
@@ -257,10 +279,10 @@ index a2546ea..b787643 100644
  			"{USER}/app.slice/app-org.gnome.Terminal.slice/vte-spawn-1c2d.scope"
  		)));
 diff --git a/app/tern/src/daemon/server.rs b/app/tern/src/daemon/server.rs
-index 5275353..434feeb 100644
+index 816f8595e..5b3e52a9b 100644
 --- a/app/tern/src/daemon/server.rs
 +++ b/app/tern/src/daemon/server.rs
-@@ -4267,6 +4267,12 @@ impl Daemon {
+@@ -4284,6 +4284,12 @@ impl Daemon {
  		// Tern's omp, once installed, is the `omp` every pane runs.
  		#[cfg(desktop)]
  		crate::managed::pane_path(&mut env, base_env.as_deref());
@@ -274,7 +296,7 @@ index 5275353..434feeb 100644
  		let options = SpawnOptions {
  			program:           &program,
 diff --git a/app/tern/src/main.rs b/app/tern/src/main.rs
-index 6b8fb44..57ea0ff 100644
+index 6b8fb4457..57ea0ffd1 100644
 --- a/app/tern/src/main.rs
 +++ b/app/tern/src/main.rs
 @@ -137,6 +137,12 @@ fn main() -> ExitCode {
