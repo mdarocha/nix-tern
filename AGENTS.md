@@ -15,6 +15,7 @@ Builds [Tern](https://github.com/stencil-hq/tern) from source with three patches
 - `modules/nixos.nix` sets defaults only for what can't work on NixOS, with `mkDefault`. Personal preferences belong in the user's configuration.
 - The flake **MUST** evaluate without import from derivation: `rustToolchain` in `source.json` is a copy of the channel in upstream's `rust-toolchain.toml`, which `update.py` keeps in sync.
 - The module takes its package from this flake, built with the flake's own nixpkgs. A user's nixpkgs would give a different build.
+- CI pushes what it builds on `main` to the `nix-tern` Cachix cache. Pull requests only pull. `CACHIX_AUTH_TOKEN` **MUST** only be passed to the nix-magic-setup step.
 
 ## Changing a patch
 
@@ -35,7 +36,7 @@ nix build .#checks.x86_64-linux.patches
 
 ## Checks
 
-`nix flake check` runs all of them, and builds Tern, which takes about an hour and 16 GB of memory. To run one:
+`nix flake check` runs all of them. It builds Tern if the [binary cache](README.md#binary-cache) doesn't have it, for example after a change to a patch, which takes about an hour and 16 GB of memory. To run one:
 
 ```sh
 nix build .#checks.x86_64-linux.pre-commit # linters and formatters

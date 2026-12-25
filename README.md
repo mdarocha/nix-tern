@@ -42,7 +42,28 @@ Then import the module in a NixOS configuration:
 | `programs.tern.package`  | The Tern package. The default is built with this flake's own nixpkgs. |
 | `programs.tern.settings` | Managed settings, with the keys of Tern's `settings.json`.            |
 
-To try Tern without the module, run `nix run github:mdarocha/nix-tern`. This compiles Tern from source, which takes about an hour and 16 GB of memory.
+Set up the [binary cache](#binary-cache) before you enable Tern.
+
+To try Tern without the module, run `nix run github:mdarocha/nix-tern`. Nix asks whether to use the binary cache, which works if you are a [trusted user](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-trusted-users) or have set it up. Otherwise, it compiles Tern from source.
+
+### Binary cache
+
+CI builds Tern on `main` and pushes it to [nix-tern.cachix.org](https://app.cachix.org/cache/nix-tern), so a new version is there about an hour after it's merged. Without the cache, Nix compiles Tern on your machine, which takes about an hour and 16 GB of memory. Add it to your NixOS configuration:
+
+```nix
+nix.settings = {
+  substituters = [ "https://nix-tern.cachix.org" ];
+  trusted-public-keys = [
+    "nix-tern.cachix.org-1:3bOr4gb93qEdbFCZI4IZX9eDyYg1hTkkmXlIGzDF4o0="
+  ];
+};
+```
+
+> [!IMPORTANT]
+> Switch to a configuration with these settings before you enable `programs.tern`. The settings only apply after a switch, so a first switch with both compiles Tern.
+
+> [!WARNING]
+> Don't override this flake's nixpkgs with `inputs.nix-tern.inputs.nixpkgs.follows`. Tern is then a different build, which the cache doesn't have.
 
 ### Managed settings
 
