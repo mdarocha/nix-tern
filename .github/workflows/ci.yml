@@ -12,9 +12,9 @@ permissions:
   contents: read
 
 concurrency:
-  # The run ID is unique, so only runs of a pull request cancel each other.
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  # Runs on main wait for each other, so that the next one finds Tern in the cache.
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
