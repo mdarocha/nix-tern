@@ -1,6 +1,13 @@
 {
   description = "Tern, Stencil's terminal workspace, built from source for NixOS";
 
+  nixConfig = {
+    extra-substituters = [ "https://nix-tern.cachix.org" ];
+    extra-trusted-public-keys = [
+      "nix-tern.cachix.org-1:3bOr4gb93qEdbFCZI4IZX9eDyYg1hTkkmXlIGzDF4o0="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-parts = {
