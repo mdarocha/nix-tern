@@ -28,7 +28,7 @@ index 092d96a..90c5ef7 100644
  		*settings = Settings::load();
  		format!("Could not save this machine's settings: {error}")
 diff --git a/app/tern/src/managed.rs b/app/tern/src/managed.rs
-index 4d5965a..ece1018 100644
+index 48cd63b..4f5a211 100644
 --- a/app/tern/src/managed.rs
 +++ b/app/tern/src/managed.rs
 @@ -1955,6 +1955,7 @@ fn run(
@@ -40,10 +40,10 @@ index 4d5965a..ece1018 100644
  	{
  		tracing::info!(tool = root.tool.name, ?kind, "offering tool");
 diff --git a/app/tern/src/session.rs b/app/tern/src/session.rs
-index 0c61c4e..67a6035 100644
+index 50ded68..0baf57d 100644
 --- a/app/tern/src/session.rs
 +++ b/app/tern/src/session.rs
-@@ -196,6 +196,10 @@ pub struct Session {
+@@ -202,6 +202,10 @@ pub struct Session {
  	/// settings include: those up to its own last save or the last it took
  	/// on ([`Self::follow_saved`]).
  	saves_seen:            u64,
@@ -54,7 +54,7 @@ index 0c61c4e..67a6035 100644
  	/// The private home an ephemeral session's programs run in, removed
  	/// with the session ([`stencil_login::home`], [`home_dir`],
  	/// [`scratch_dir`]).
-@@ -766,6 +770,7 @@ impl Session {
+@@ -787,6 +791,7 @@ impl Session {
  			version: 0,
  			ephemeral,
  			saves_seen: crate::settings::saves(),
@@ -62,25 +62,28 @@ index 0c61c4e..67a6035 100644
  			#[cfg(unix)]
  			private_home: home,
  			window_key: String::new(),
-@@ -4378,6 +4383,13 @@ impl Session {
+@@ -4573,6 +4578,16 @@ impl Session {
  	/// thread); a failure becomes an error toast, at once or from
  	/// [`Self::poll`] once the write fails.
  	pub fn save_settings(&mut self) {
 +		#[cfg(native)]
-+		if !self.ephemeral
-+			&& let Some(managed) = crate::settings::managed::enforce(&mut self.settings)
-+		{
-+			self.settings_enforced += 1;
-+			self.out.toasts.push(unsaved_toast(managed));
++		if !self.ephemeral {
++			let chrome = self.settings.window_chrome();
++			if let Some(managed) = crate::settings::managed::enforce(&mut self.settings) {
++				// The window already took the change on.
++				self.apply_settings_chrome(&chrome, &self.settings.window_chrome());
++				self.settings_enforced += 1;
++				self.out.toasts.push(unsaved_toast(managed));
++			}
 +		}
  		self.touch();
  		self.repos.configure(&self.settings.git);
  		#[cfg(desktop)]
 diff --git a/app/tern/src/settings.rs b/app/tern/src/settings.rs
-index f067545..21c46c3 100644
+index d1df608..db39142 100644
 --- a/app/tern/src/settings.rs
 +++ b/app/tern/src/settings.rs
-@@ -1029,6 +1029,10 @@ pub struct Settings {
+@@ -1049,6 +1049,10 @@ pub struct Settings {
  	/// since the version launched before (`crate::changelog`); off, it
  	/// doesn't, and the palette's What's new still shows them.
  	pub whats_new:               bool = true,
@@ -91,7 +94,7 @@ index f067545..21c46c3 100644
  	/// A shipped Tern sends crash and freeze reports from the logs
  	/// folder to build.stencil.so (`crate::crash`; Settings › Advanced ›
  	/// Send crash reports); off, they stay on disk unsent.
-@@ -1636,6 +1640,7 @@ impl Settings {
+@@ -1862,6 +1866,7 @@ impl Settings {
  			if let Err(error) = ui_state::restore(dir, &mut values) {
  				tracing::warn!(path = %path.display(), %error, "cannot restore or migrate UI state");
  			}
@@ -99,7 +102,7 @@ index f067545..21c46c3 100644
  			Self::from_values(values)
  		};
  		#[cfg(wasm)]
-@@ -2050,9 +2055,10 @@ fn prune(values: &mut Map<String, Value>, defaults: &Map<String, Value>, path: &
+@@ -2262,9 +2267,10 @@ fn prune(values: &mut Map<String, Value>, defaults: &Map<String, Value>, path: &
  #[cfg(native)]
  fn write(dir: &Path, changes: Value) -> io::Result<()> {
  	let _span = tracing::debug_span!("settings_save", path = %dir.display()).entered();
@@ -111,7 +114,7 @@ index f067545..21c46c3 100644
  	ui_state::save(dir, changes)
  }
  
-@@ -2170,6 +2176,8 @@ pub mod files;
+@@ -2387,6 +2393,8 @@ pub mod files;
  mod keybinds;
  mod layout;
  pub mod lsp;
@@ -120,7 +123,7 @@ index f067545..21c46c3 100644
  pub mod notebook;
  pub mod prompt;
  pub(crate) mod schema;
-@@ -2195,10 +2203,12 @@ fn saved<T: serde::de::DeserializeOwned + Default>() -> T {
+@@ -2412,10 +2420,12 @@ fn saved<T: serde::de::DeserializeOwned + Default>() -> T {
  	let Some(path) = config_dir().map(|dir| dir.join(FILE)) else {
  		return T::default();
  	};
@@ -509,10 +512,10 @@ index 0000000..0ba1b10
 +	}
 +}
 diff --git a/app/tern/src/view/account.rs b/app/tern/src/view/account.rs
-index e7acef4..9c61fc6 100644
+index 8f52173..911862a 100644
 --- a/app/tern/src/view/account.rs
 +++ b/app/tern/src/view/account.rs
-@@ -527,7 +527,10 @@ pub fn attach(app: &mut Tern, wake: stencil_thread::Wake) {
+@@ -549,7 +549,10 @@ pub fn attach(app: &mut Tern, wake: stencil_thread::Wake) {
  fn loaded(app: &mut Tern, read: Result<Option<Stored>, String>) {
  	// A saved sign-in, or none, puts the first start behind. The welcome
  	// card must not cover the session recovery controls.
@@ -525,13 +528,13 @@ index e7acef4..9c61fc6 100644
  	match read {
  		Ok(Some(stored)) if stored.refresh_token.is_some() => {
 diff --git a/app/tern/src/view/prefs/mod.rs b/app/tern/src/view/prefs/mod.rs
-index 97d6958..a1fc99e 100644
+index 9c0a3b9..f5a5b6b 100644
 --- a/app/tern/src/view/prefs/mod.rs
 +++ b/app/tern/src/view/prefs/mod.rs
-@@ -927,8 +927,10 @@ impl PrefsModel for TernPrefsModel {
- 				|| old.hibernate.enabled != next.hibernate.enabled
- 				|| old.renderer != next.renderer;
+@@ -929,8 +929,10 @@ impl PrefsModel for TernPrefsModel {
+ 			let new_chrome = next.window_chrome();
  			app.session.settings = next;
+ 			app.session.apply_settings_chrome(&old_chrome, &new_chrome);
 +			let enforced = app.session.settings_enforced;
  			app.session.save_settings();
 -			if keys {
@@ -540,7 +543,7 @@ index 97d6958..a1fc99e 100644
  				super::keys::apply(app);
  			}
  			if plugins {
-@@ -1264,18 +1266,20 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
+@@ -1265,18 +1267,20 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
  	if app
  		.ui
  		.context::<ClientSettings>(kit.root())
@@ -566,7 +569,7 @@ index 97d6958..a1fc99e 100644
  		return;
  	};
  	let kit = kit::Prefs::from_root(root);
-@@ -1514,7 +1518,7 @@ pub fn mount(app: &mut Tern) {
+@@ -1515,7 +1519,7 @@ pub fn mount(app: &mut Tern) {
  	app.ui
  		.watch_context::<ClientSettings>(root, settings_changed);
  	app.ui
